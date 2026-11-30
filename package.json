@@ -1,0 +1,40 @@
+{
+  "name": "cc-center",
+  "version": "0.1.0",
+  "description": "Switch between several Claude Code accounts on macOS; auto-switch and resume when a usage limit is hit",
+  "type": "module",
+  "bin": {
+    "ccs": "bin/ccs.js",
+    "ccr": "bin/ccr.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "darwin"
+  ],
+  "license": "MIT",
+  "author": "Tolib-N8",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Tolib-N8/cc-center.git"
+  },
+  "homepage": "https://github.com/Tolib-N8/cc-center#readme",
+  "bugs": {
+    "url": "https://github.com/Tolib-N8/cc-center/issues"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "anthropic",
+    "cli",
+    "macos",
+    "keychain",
+    "accounts",
+    "rate-limit"
+  ],
+  "files": [
+    "bin",
+    "src"
+  ]
+}
