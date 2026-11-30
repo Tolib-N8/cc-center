@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "rebuild": "electron-rebuild -f -w node-pty",
     "dist": "electron-vite build && electron-builder --mac --dir",
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.mjs\"",
     "install_app": "npm run dist && rm -rf ~/Applications/\"CC Center.app\" && mkdir -p ~/Applications && cp -R \"dist/mac-arm64/CC Center.app\" ~/Applications/"
   },
   "dependencies": {
