@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { SquareTerminal, Plus } from 'lucide-react';
+import { SquareTerminal, Plus, Users } from 'lucide-react';
 import { useUi, set } from '../lib/store';
 import { focusTerm } from '../lib/terminals';
 import { STATUS_TEXT, shortPath, fmtTokens, labelOf, MODELS } from '../lib/format';
@@ -35,6 +35,11 @@ function Card({ t, n }: { t: TabInfo; n: number }) {
         <span className="muted"> · {since(t.statusSince)}</span>
       </div>
       {t.lastText || !perm ? <div className={`ov-last${busy ? ' live' : ''}`}>{t.lastText || (t.status === 'starting' ? 'Запускается…' : 'Пока без ответа')}</div> : null}
+      {t.team ? (
+        <div className="ov-team" onClick={(e) => { e.stopPropagation(); set({ agentsGrid: false, activeTab: t.id, view: 'agents', teamOpen: true, changesOpen: false }); }} title="Открыть панель команды">
+          <Users size={12} /> Команда: {t.team.running ? `${t.team.running} работают, ` : ''}{t.team.total} агентов{t.team.phase ? ` · ${t.team.phase}` : ''}
+        </div>
+      ) : null}
       {perm ? <div onClick={(e) => e.stopPropagation()}><PermissionCard p={perm} /></div> : null}
       <div className="ov-meta">
         <span className="ov-path" title={t.cwd}><bdi>{shortPath(t.cwd)}</bdi></span>

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, X, RotateCcw, MessageSquareText, FolderOpen, FileDiff, LayoutGrid } from 'lucide-react';
+import { Plus, X, RotateCcw, MessageSquareText, FolderOpen, FileDiff, LayoutGrid, Users } from 'lucide-react';
 import { useUi, set, run, openTab, get, answerPerm } from '../lib/store';
 import { PermissionCard } from '../components/PermissionCard';
 import { ChangesPanel, setChangesCount } from '../components/ChangesPanel';
+import { TeamView } from './TeamView';
 import { api, type TabInfo } from '../lib/api';
 import { attach, fitTerm, focusTerm, dispose } from '../lib/terminals';
 import { MODELS, EFFORTS, MODES, STATUS_TEXT, shortPath, baseName, fmtTokens } from '../lib/format';
@@ -51,6 +52,7 @@ export function TabStrip() {
 function Toolbar({ t }: { t: TabInfo }) {
   const app = useUi((s) => s.app);
   const changesOpen = useUi((s) => s.changesOpen);
+  const teamOpen = useUi((s) => s.teamOpen);
   const count = useUi((s) => s.changesCount[t.id]);
   // Keep the "changes" count fresh even while the panel is closed (cheap git status).
   useEffect(() => {
@@ -90,7 +92,12 @@ function Toolbar({ t }: { t: TabInfo }) {
         {t.usage ? <span className="muted" title={`Эта сессия: ${t.usage.turns} ход., вывод ${fmtTokens(t.usage.output)}, из кэша ${fmtTokens(t.usage.cacheRead)}`}> · {fmtTokens(t.usage.tokens)} ток.</span> : null}
         {preset ? <span className="muted"> · {preset.name}</span> : null}
       </span>
-      <button className={`btn ghost${changesOpen ? ' on' : ''}`} title="Изменения в папке агента (⌘⇧D)" onClick={() => set({ changesOpen: !changesOpen })}>
+      {t.team || teamOpen ? (
+        <button className={`btn ghost${teamOpen ? ' on' : ''}`} title="Сабагенты этой сессии и доска /team" onClick={() => set({ teamOpen: !teamOpen, changesOpen: false })}>
+          <Users size={14} /> Команда{t.team?.running ? <span className="badge live">{t.team.running}</span> : t.team ? <span className="badge">{t.team.total}</span> : null}
+        </button>
+      ) : null}
+      <button className={`btn ghost${changesOpen ? ' on' : ''}`} title="Изменения в папке агента (⌘⇧D)" onClick={() => set({ changesOpen: !changesOpen, teamOpen: false })}>
         <FileDiff size={14} /> Изменения{count ? <span className="badge">{count}</span> : null}
       </button>
       <button className="btn ghost" title="Шаблоны промптов (⌘K)" aria-label="Шаблоны промптов" onClick={() => set({ paletteOpen: true })}><MessageSquareText size={14} /></button>
@@ -164,10 +171,11 @@ export function AgentsView() {
   const view = useUi((s) => s.view);
   const perm = useUi((s) => s.perms.find((p) => p.tabId === s.activeTab));
   const changesOpen = useUi((s) => s.changesOpen);
+  const teamOpen = useUi((s) => s.teamOpen);
   const grid = useUi((s) => s.agentsGrid);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'd') { e.preventDefault(); e.stopPropagation(); set((s) => ({ changesOpen: !s.changesOpen })); }
+      if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'd') { e.preventDefault(); e.stopPropagation(); set((s) => ({ changesOpen: !s.changesOpen, teamOpen: false })); }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
@@ -188,10 +196,11 @@ export function AgentsView() {
       {grid && tabs.length ? <Overview /> : null}
       {!grid && t ? <Toolbar t={t} /> : null}
       {!grid && perm ? <PermissionCard p={perm} inline /> : null}
+      {!grid && teamOpen && t ? <TeamView key={t.id} tab={t} /> : null}
       {tabs.length ? (
-        <div className="agent-body" hidden={grid}>
+        <div className="agent-body" hidden={grid || teamOpen}>
           <div className="terms">
-            {tabs.map((x) => <TermHost key={x.id} id={x.id} visible={view === 'agents' && !grid && x.id === active} />)}
+            {tabs.map((x) => <TermHost key={x.id} id={x.id} visible={view === 'agents' && !grid && !teamOpen && x.id === active} />)}
           </div>
           {changesOpen && t ? <ChangesPanel key={t.id} tab={t} /> : null}
         </div>

@@ -42,6 +42,9 @@ Every tab is the real `claude` in its own folder (through a PTY), not an API wra
 - **Model, effort and permission mode per tab.** Claude restarts with the same session and new flags; the global default model is untouched (unlike `/model`).
 - **Per-tab usage**: tokens the session has used so far.
 
+### Agent teams: flow map, timeline and feed
+When a session runs subagents (for example a `/team` skill with an architect, developers in git worktrees, a reviewer, QA and security), the **Team** button opens a screen with the whole process: a **flow map** (who handed work to whom; agents started in one message share a column; arrows labelled with the handover and animated into running agents), a **timeline** (a lane per agent and for the lead, a tick per tool call coloured by kind, ✗ for errors, the lead's spawns, questions to you and merges; hover and click), and the selected agent's **live feed** (the lead's prompt, its words, every tool call with timing and result, its final report). Built from Claude Code's own subagent transcripts and `.team/<slug>/`.
+
 ### Overview of all agents
 <img src="docs/screenshots/overview.png" alt="Overview: agent cards with status, last words, tokens and a permission request" width="900">
 

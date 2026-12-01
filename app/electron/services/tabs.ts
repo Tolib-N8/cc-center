@@ -14,8 +14,9 @@ import { shellEnv, findClaude } from './env';
 import { presetById, touchProject, getState } from './store';
 import * as accounts from './accounts';
 import { TranscriptTail } from './transcriptTail';
+import { TeamTracker } from './team';
 import { addPermission, answerPermission, releaseTab, pendingForTab } from './permissions';
-import type { AccountsState, NewTabRequest, PermissionDecision, PermissionInfo, TabInfo, TabStatus } from '../shared';
+import type { TeamState, TeamTimeline, AgentFeed, AccountsState, NewTabRequest, PermissionDecision, PermissionInfo, TabInfo, TabStatus } from '../shared';
 
 interface Tab {
   info: TabInfo;
@@ -28,6 +29,7 @@ interface Tab {
   cols: number;
   rows: number;
   tail: TranscriptTail | null;    // token/turn counter over the session transcript
+  team: TeamTracker;              // subagents of the session (+ /team board)
   restartWhenIdle: string | null; // banner; restart on the next Stop (account switched while busy)
   transcript: string | null; // session file from the hooks; resume only once it exists
   backlog: string; // tail of everything shown, replayed when a window/renderer opens again
@@ -79,7 +81,21 @@ export function backlog(id: string) {
 }
 
 // Read new transcript lines into the tab's usage/lastText. True when something changed.
+// The lead finished its turn but subagents still run in the background: say so.
+const TEAM_TEXT = 'агенты работают: ';
+function teamStatusText(t: Tab) {
+  const n = t.info.team?.running ?? 0;
+  if (n && (t.info.status === 'done' || t.info.status === 'ready') && (!t.info.statusText || t.info.statusText.startsWith(TEAM_TEXT))) t.info.statusText = TEAM_TEXT + n;
+  else if (!n && t.info.statusText.startsWith(TEAM_TEXT)) t.info.statusText = '';
+}
+
 function refreshStats(t: Tab): boolean {
+  if (t.team.refresh(busy(t))) {
+    t.info.team = t.team.summary();
+    teamStatusText(t);
+    if (t.tail) t.tail.update();
+    return true;
+  }
   if (!t.tail || !t.tail.update()) return false;
   const u = t.tail.stats;
   t.info.usage = { tokens: u.input + u.output + u.cacheWrite, output: u.output, cacheRead: u.cacheRead, turns: u.turns };
@@ -92,6 +108,7 @@ function setStatus(t: Tab, status: TabStatus, text = '') {
   refreshStats(t);
   t.info.status = status;
   t.info.statusText = text;
+  teamStatusText(t);
   changed();
 }
 
@@ -169,9 +186,9 @@ export function createTab(req: NewTabRequest): TabInfo {
       id, title: req.title || path.basename(req.cwd) || req.cwd, cwd: req.cwd, presetId: preset.id,
       model: preset.model, effort: preset.effort, permissionMode: preset.permissionMode,
       worktree: req.worktree ?? null, sessionId: req.resumeSessionId ?? null,
-      status: 'starting', statusText: '', accountName: null, createdAt: Date.now(), resumeAt: null, statusSince: Date.now(), usage: null, lastText: '',
+      status: 'starting', statusText: '', accountName: null, createdAt: Date.now(), resumeAt: null, statusSince: Date.now(), usage: null, lastText: '', team: null,
     },
-    appendSystemPrompt: preset.appendSystemPrompt, proc: null, accountUuid: null, restarting: false, transcript: null, restartWhenIdle: null, tail: null,
+    appendSystemPrompt: preset.appendSystemPrompt, proc: null, accountUuid: null, restarting: false, transcript: null, restartWhenIdle: null, tail: null, team: new TeamTracker(req.cwd),
     out: '', flush: null, cols: 120, rows: 32, backlog: '', total: 0,
   };
   tabs.set(id, t);
@@ -311,6 +328,7 @@ function onHook(msg: any) {
   if (msg.transcriptPath) {
     t.transcript = msg.transcriptPath;
     if (t.tail?.file !== msg.transcriptPath) t.tail = new TranscriptTail(msg.transcriptPath);
+    t.team.setTranscript(msg.transcriptPath);
   }
   if (msg.cwd && msg.cwd !== t.info.cwd && fs.existsSync(msg.cwd)) t.info.cwd = msg.cwd;
   // Claude moved on (new turn, finished, restarted): any open card is stale.
@@ -319,7 +337,7 @@ function onHook(msg: any) {
     case 'SessionStart': setStatus(t, 'ready'); break;
     case 'UserPromptSubmit': setStatus(t, 'working', msg.prompt ?? ''); break;
     case 'PermissionRequest':
-      setStatus(t, 'waiting', msg.toolName ? `разрешение: ${msg.toolName}` : 'нужно разрешение');
+      setStatus(t, 'waiting', msg.message ?? (msg.toolName ? `разрешение: ${msg.toolName}` : 'нужно разрешение'));
       events.attention(t.info, 'waiting'); break;
     case 'Notification':
       if (pendingForTab(t.info.id).length) break; // the permission card already says what it waits for
@@ -333,6 +351,14 @@ function onHook(msg: any) {
       else { setStatus(t, 'error', String(msg.message ?? msg.error ?? 'ошибка API')); events.attention(t.info, 'error'); }
       break;
     case 'SessionEnd': break;
+    case 'SubagentStart':
+    case 'SubagentStop':
+      t.team.onHook(msg.event, msg.agentId, msg.agentType, msg.lastMessage ?? undefined);
+      t.team.refresh(busy(t));
+      t.info.team = t.team.summary();
+      teamStatusText(t);
+      changed();
+      break;
     default: changed();
   }
 }
@@ -350,7 +376,7 @@ function onPermission(msg: any, sock: net.Socket) {
   if (msg.sessionId) t.info.sessionId = msg.sessionId;
   const info: PermissionInfo = {
     id: String(msg.requestId), tabId: t.info.id, tabTitle: t.info.title, toolName: msg.toolName ?? 'инструмент',
-    summary: msg.summary ?? '', alwaysLabel: msg.alwaysLabel ?? null, at: Date.now(),
+    summary: msg.summary ?? '', alwaysLabel: msg.alwaysLabel ?? null, agentType: msg.agentType ?? null, at: Date.now(),
   };
   addPermission(info, sock);
   setStatus(t, 'waiting', `разрешение: ${label}`);
@@ -460,4 +486,25 @@ export function startLimitWatch() {
       accounts.refreshUsage().catch(() => {});
     }
   }, 60_000);
+}
+
+export function teamState(id: string): TeamState | null {
+  const t = tabs.get(id);
+  if (!t) return null;
+  t.team.refresh(busy(t));
+  const st = t.team.state();
+  t.info.team = t.team.summary();
+  return st;
+}
+
+export function teamTimeline(id: string): TeamTimeline | null {
+  const t = tabs.get(id);
+  if (!t) return null;
+  t.team.refresh(busy(t));
+  return t.team.timeline();
+}
+
+export function teamFeed(id: string, agentId: string, from: number): AgentFeed | null {
+  const t = tabs.get(id);
+  return t ? t.team.feed(agentId, from) : null;
 }

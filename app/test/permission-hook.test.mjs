@@ -67,3 +67,21 @@ test('terminal, closed socket and old app fall back to claude\'s own dialog', as
   assert.equal(old.out, '');
   assert.ok(old.ms < 4000, `gave up quickly without ack (${old.ms} ms)`);
 });
+
+test('questions (AskUserQuestion) are not answered by the app, only reported', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccs-q-'));
+  const sock = path.join(dir, 's.sock');
+  let got = null;
+  const server = net.createServer((c) => { let b = ''; c.on('data', (d) => { b += d; }); c.on('end', () => { got = JSON.parse(b); }); });
+  await new Promise((r) => server.listen(sock, r));
+  const child = spawn(process.execPath, [CCS, 'hook'], { env: { ...process.env, CCS_APP_SOCKET: sock, CCS_TAB_ID: 'tab1' } });
+  child.stdin.end(JSON.stringify({ hook_event_name: 'PermissionRequest', tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Что делаем с веткой?' }] } }));
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  await new Promise((r) => child.on('close', r));
+  await new Promise((r) => setTimeout(r, 50));
+  server.close();
+  assert.equal(out, '');
+  assert.equal(got.type, undefined);
+  assert.equal(got.message, 'вопрос: Что делаем с веткой?');
+});

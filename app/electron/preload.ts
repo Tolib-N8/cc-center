@@ -25,6 +25,7 @@ const api = {
     history: invoke('accounts:history'), installHooks: invoke('hooks:install'), onUpdate: on('accounts:update'),
   },
   sessions: { list: invoke('sessions:list'), search: invoke('sessions:search'), transcript: invoke('sessions:transcript') },
+  team: { get: invoke('team:get'), timeline: invoke('team:timeline'), feed: invoke('team:feed') },
   perm: { list: invoke('perm:list'), answer: invoke('perm:answer'), onUpdate: on('perm:update') },
   queue: { list: invoke('queue:list'), add: invoke('queue:add'), remove: invoke('queue:remove'), runNow: invoke('queue:runNow'), onUpdate: on('queue:update') },
   onNotice: on('app:notice'),

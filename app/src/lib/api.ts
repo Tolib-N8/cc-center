@@ -1,7 +1,7 @@
 import type { CcApi } from '../../electron/preload';
 export type {
   TabInfo, TabStatus, AccountsState, AccountInfo, AppState, Preset, Project, Snippet, SessionMeta,
-  TranscriptItem, SearchHit, UsagePoint, NewTabRequest, UsageWindow, PermissionInfo, PermissionDecision, Settings, GitChanges, GitFile, QueueItem, QueueRequest, UsageForecast,
+  TranscriptItem, SearchHit, UsagePoint, NewTabRequest, UsageWindow, PermissionInfo, PermissionDecision, Settings, GitChanges, GitFile, QueueItem, QueueRequest, UsageForecast, TeamState, TeamTimeline, AgentFeed, FeedEvent, LeadMark, TimelineLane, ToolCat, SubAgentInfo, TeamTask, TeamReview, TeamBoard, TeamRole,
 } from '../../electron/shared';
 
 declare global { interface Window { cc: CcApi } }

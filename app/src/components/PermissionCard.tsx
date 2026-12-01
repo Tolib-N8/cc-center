@@ -1,5 +1,6 @@
 import { ShieldQuestion } from 'lucide-react';
 import { answerPerm, set } from '../lib/store';
+import { roleLabel } from './team/parts';
 import type { PermissionInfo } from '../lib/api';
 
 // One permission request from an agent. `inline` = the banner above the active
@@ -10,7 +11,7 @@ export function PermissionCard({ p, inline }: { p: PermissionInfo; inline?: bool
     <div className={`perm${inline ? ' perm-inline' : ''}`}>
       <div className="perm-head" onClick={inline ? undefined : open} role={inline ? undefined : 'button'} title={inline ? undefined : 'Открыть вкладку'}>
         <ShieldQuestion size={14} />
-        {inline ? <span>Claude просит разрешение</span> : <span className="perm-tab">{p.tabTitle}</span>}
+        {inline ? <span>{p.agentType ? `${roleLabel(p.agentType)} просит разрешение` : 'Claude просит разрешение'}</span> : <span className="perm-tab">{p.tabTitle}{p.agentType ? ` · ${roleLabel(p.agentType)}` : ''}</span>}
         <span className="perm-tool">{p.toolName}</span>
       </div>
       <div className="perm-what" title={p.summary}>{p.summary || 'без подробностей'}</div>

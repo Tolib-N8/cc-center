@@ -38,6 +38,7 @@ export interface PermissionInfo {
   toolName: string;
   summary: string;
   alwaysLabel: string | null; // rules "always allow" adds; null = not offered
+  agentType: string | null;   // set when a subagent asks (e.g. team-developer)
   at: number;
 }
 
@@ -66,6 +67,7 @@ export interface TabInfo {
   statusSince: number;        // when the current status started
   usage: { tokens: number; output: number; cacheRead: number; turns: number } | null; // this session so far
   lastText: string;           // the agent's last words (tail)
+  team: { running: number; total: number; phase: string | null } | null; // subagents of this session
 }
 
 export interface NewTabRequest {
@@ -153,3 +155,77 @@ export interface QueueItem {
   tabId: string | null;
   error: string | null;
 }
+
+// Subagents of a session and the /team workflow board (.team/<slug>/)
+export type TeamRole = 'architect' | 'developer' | 'qa' | 'reviewer' | 'security';
+export interface SubAgentInfo {
+  id: string;
+  type: string;               // agent type, e.g. team-developer, Explore
+  role: TeamRole | null;
+  description: string;
+  model: string | null;
+  status: 'running' | 'done' | 'stopped';
+  startedAt: number;
+  endedAt: number | null;
+  tokens: number;
+  toolCalls: number;
+  lastTool: string;
+  lastText: string;
+  cwd: string;                // worktree for isolated developers
+  task: string | null;        // T2 / F1 for team developers
+}
+export interface TeamTask { id: string; title: string; wave: number | null; depends: string; kind: 'task' | 'fix'; status: 'todo' | 'running' | 'done' | 'merged' }
+export interface TeamReview { role: 'reviewer' | 'qa' | 'security'; round: number; blocker: number; major: number; minor: number; verdict: string | null; file: string }
+export interface TeamBoard {
+  slug: string;
+  dir: string;
+  title: string | null;
+  phase: number;              // index into phases
+  phases: string[];
+  tasks: TeamTask[];
+  reviews: TeamReview[];
+  hasPlan: boolean;
+  hasReport: boolean;
+  branch: string | null;
+}
+export interface TeamState { agents: SubAgentInfo[]; board: TeamBoard | null }
+
+// Timeline of a team run
+export interface LeadMark {
+  at: number;
+  end?: number;
+  kind: 'run' | 'spawn' | 'question' | 'merge';
+  label: string;
+  agentType?: string | null;
+  toolUseId?: string;
+  msg?: string;
+  answer?: string | null;
+  error?: boolean;
+}
+export type ToolCat = 'read' | 'edit' | 'run' | 'web' | 'other';
+export interface TimelineLane {
+  agentId: string;
+  start: number;
+  end: number | null;          // null = still running
+  ticks: [number, ToolCat, 0 | 1, number, string][]; // [time, category, error, event index, short label]
+}
+export interface TeamTimeline {
+  start: number;               // left edge: run start or first agent
+  now: number;
+  run: string | null;          // the /team prompt, if any
+  lead: LeadMark[];
+  lanes: TimelineLane[];
+  columns: string[][];         // agent ids started together
+}
+export interface FeedEvent {
+  i: number;
+  at: number;
+  kind: 'tool' | 'text' | 'prompt';
+  label: string;
+  name?: string;
+  cat?: ToolCat;
+  end?: number;
+  error?: boolean;
+  result?: string;
+}
+export interface AgentFeed { agentId: string; events: FeedEvent[]; next: number }

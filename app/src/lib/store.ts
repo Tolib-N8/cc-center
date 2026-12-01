@@ -18,6 +18,7 @@ interface UiState {
   staleTabs: string[];
   perms: PermissionInfo[];
   changesOpen: boolean;
+  teamOpen: boolean;
   agentsGrid: boolean;
   queue: QueueItem[];
   changesCount: Record<string, number>;
@@ -25,7 +26,7 @@ interface UiState {
 
 let state: UiState = {
   view: 'agents', tabs: [], activeTab: null, accounts: null, app: null,
-  newTabOpen: false, newTabCwd: null, newTabQuick: false, paletteOpen: false, toast: null, staleTabs: [], perms: [], changesOpen: false, agentsGrid: false, changesCount: {}, queue: [],
+  newTabOpen: false, newTabCwd: null, newTabQuick: false, paletteOpen: false, toast: null, staleTabs: [], perms: [], changesOpen: false, teamOpen: false, agentsGrid: false, changesCount: {}, queue: [],
 };
 const subs = new Set<() => void>();
 

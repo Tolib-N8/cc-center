@@ -23,7 +23,7 @@ export const APP_SOCKET = Buffer.byteLength(SOCKET_DEFAULT) < 100 ? SOCKET_DEFAU
   : path.join('/tmp', `cc-center-${process.getuid?.() ?? 0}-${createHash('sha1').update(CCS_DIR).digest('hex').slice(0, 10)}.sock`);
 
 // Events the app uses for tab status. StopFailure is always on (rate-limit switching).
-export const STATUS_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'Notification', 'PermissionRequest', 'SessionEnd'];
+export const STATUS_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'Notification', 'PermissionRequest', 'SessionEnd', 'SubagentStart', 'SubagentStop'];
 // Claude Code kills a hook after its `timeout` (seconds). The permission hook waits
 // for a human, so it gets a long one; the hook itself gives up a bit earlier.
 export const PERMISSION_HOOK_TIMEOUT = 900;
@@ -53,6 +53,15 @@ export function suggestionLabel(suggestions) {
     else if (s?.type === 'setMode' && s.mode) parts.push(`режим ${s.mode}`);
   }
   return parts.length ? parts.join(', ') : null;
+}
+
+const QUESTION_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
+export function questionText(tool, input = {}) {
+  if (tool === 'AskUserQuestion') {
+    const q = Array.isArray(input?.questions) ? input.questions[0] : null;
+    return `вопрос: ${(q?.question ?? '').replace(/\s+/g, ' ').slice(0, 200)}`;
+  }
+  return 'план ждёт одобрения';
 }
 
 // What the hook prints for the app's answer; null = let claude ask in the terminal.
@@ -113,11 +122,20 @@ export async function runHook() {
   const event = ev.hook_event_name;
 
   const sock = process.env.CCS_APP_SOCKET, tab = process.env.CCS_TAB_ID;
+  // Questions to the user (checkpoints, plan approval) are answered in the terminal,
+  // not with allow/deny: only tell the app what is being asked.
+  if (sock && tab && event === 'PermissionRequest' && QUESTION_TOOLS.has(ev.tool_name)) {
+    await sendToApp(sock, {
+      tabId: tab, event, sessionId: ev.session_id, cwd: ev.cwd, toolName: ev.tool_name,
+      message: questionText(ev.tool_name, ev.tool_input), agentType: ev.agent_type ?? null, at: Date.now(),
+    });
+    return;
+  }
   if (sock && tab && event === 'PermissionRequest') {
     const decision = await askApp(sock, {
       type: 'permission', requestId: randomUUID(), tabId: tab, event, sessionId: ev.session_id, cwd: ev.cwd,
       toolName: ev.tool_name ?? null, summary: toolSummary(ev.tool_name, ev.tool_input),
-      alwaysLabel: suggestionLabel(ev.permission_suggestions), at: Date.now(),
+      alwaysLabel: suggestionLabel(ev.permission_suggestions), agentType: ev.agent_type ?? null, at: Date.now(),
     }, PERMISSION_WAIT_MS());
     const out = permissionOutput(decision, ev.permission_suggestions);
     if (out) process.stdout.write(JSON.stringify(out));
@@ -128,7 +146,10 @@ export async function runHook() {
       tabId: tab, event, sessionId: ev.session_id, cwd: ev.cwd, error: ev.error,
       message: ev.message ?? ev.error_details ?? null, toolName: ev.tool_name ?? null,
       transcriptPath: ev.transcript_path ?? null, source: ev.source ?? null,
-      prompt: typeof ev.prompt === 'string' ? ev.prompt.slice(0, 300) : null, at: Date.now(),
+      prompt: typeof ev.prompt === 'string' ? ev.prompt.slice(0, 300) : null,
+      agentId: ev.agent_id ?? null, agentType: ev.agent_type ?? null,
+      lastMessage: typeof ev.last_assistant_message === 'string' ? ev.last_assistant_message.slice(-600) : null,
+      at: Date.now(),
     });
     return;
   }

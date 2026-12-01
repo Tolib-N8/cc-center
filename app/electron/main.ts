@@ -107,6 +107,9 @@ function registerIpc() {
   h('tabs:restartStale', () => tabs.restartStale());
   h('tabs:saved', () => tabs.savedTabs());
   h('tabs:backlog', (id) => tabs.backlog(id));
+  h('team:get', (id) => tabs.teamState(id));
+  h('team:timeline', (id) => tabs.teamTimeline(id));
+  h('team:feed', (id, agentId, from) => tabs.teamFeed(id, agentId, from));
   h('perm:list', () => listPermissions());
   h('queue:list', () => queue.listQueue());
   h('queue:add', (req) => queue.addTask(req));
