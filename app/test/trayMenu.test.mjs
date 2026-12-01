@@ -1,0 +1,206 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  sanitize, cleanLabel, buildTrayMenu, trayTitle, trayTooltip, trayAttention, menuKey,
+  dispatchTrayAction, createThrottle,
+} from '../electron/services/trayMenu.ts';
+
+const acct = (over = {}) => ({
+  name: 'work', uuid: 'u1', email: 'secret.person@example.com', plan: 'max', active: true,
+  five: { pct: 72.4, locked: false, resetsAt: '2026-12-01T15:40:00Z' },
+  week: { pct: 41, locked: false, resetsAt: '2026-12-04T07:00:00Z' },
+  forecast: { minutesLeft: 40, untilReset: false, ratePerHour: 10 },
+  error: null, ...over,
+});
+const tab = (i, over = {}) => ({ id: `t${i}`, title: `tab ${i}`, status: 'working', statusText: '', agent: null, team: null, ...over });
+const perm = (over = {}) => ({ id: 'p1', tabId: 't1', tabTitle: 'tab 1', toolName: 'Bash', summary: 'npm test', alwaysLabel: null, at: 1, ...over });
+const base = (over = {}) => ({ accounts: [], activeName: null, tabs: [], perms: [], queue: [], now: 0, ...over });
+const q = (n) => Array.from({ length: n }, (_, i) => ({ id: `q${i}`, status: 'waiting' }));
+
+function walk(items, fn) {
+  for (const it of items) { fn(it); if (it.submenu) walk(it.submenu, fn); }
+}
+function checkShape(items) {
+  assert.ok(items.length > 0);
+  assert.notEqual(items[0].kind, 'separator');
+  assert.notEqual(items[items.length - 1].kind, 'separator');
+  for (let i = 1; i < items.length; i++) assert.ok(!(items[i].kind === 'separator' && items[i - 1].kind === 'separator'));
+  for (const it of items) {
+    if (it.kind === 'header') assert.equal(it.enabled, false);
+    if (it.submenu) checkShape(it.submenu);
+  }
+}
+
+test('sanitize and cleanLabel', () => {
+  assert.equal(cleanLabel('a‮b​c\x07d\ne'), 'abcd e');
+  assert.match(cleanLabel('ANTHROPIC_API_KEY=abc'), /•••/);
+  assert.ok(!cleanLabel('ANTHROPIC_API_KEY=abc').includes('abc'));
+  assert.ok(!cleanLabel('Bearer xyz.abc').includes('xyz'));
+  assert.ok(!cleanLabel('x sk-ant-api03-AAAA_bbb y').includes('AAAA'));
+  assert.ok(!cleanLabel('ghp_abcdefghijklmnop').includes('abcdef'));
+  assert.ok(!cleanLabel('AKIAABCDEFGHIJKLMNOP').includes('ABCDEFGH'));
+  assert.equal(sanitize('ok text').redacted, false);
+  assert.equal(sanitize('Bearer abc').redacted, true);
+  const t = cleanLabel('x'.repeat(100), 10);
+  assert.equal(Array.from(t).length, 10);
+  assert.ok(t.endsWith('…'));
+});
+
+test('empty tab title gets a label', () => {
+  const m = buildTrayMenu(base({ tabs: [tab(1, { title: '' })] }));
+  assert.ok(m.some((i) => i.label && i.label.includes('без названия')));
+});
+
+test('empty input', () => {
+  const m = buildTrayMenu(base());
+  assert.deepEqual(m.map((i) => i.label ?? i.kind), ['Новый агент…', 'Открыть CC Center', 'separator', 'Выйти']);
+});
+
+test('matrix', () => {
+  for (const withAcct of [false, true])
+    for (const np of [0, 1])
+      for (const nq of [0, 1])
+        for (const nt of [0, 3, 8])
+          for (const team of [false, true])
+            for (const queue of [0, 3]) {
+              const tabs = Array.from({ length: nt }, (_, i) => tab(i + 1, {
+                team: team ? { running: 1, total: 2, phase: 'Разработка', title: 'x' } : null,
+                ...(nq && i === 0 ? { status: 'waiting', statusText: 'вопрос: Ок?' } : {}),
+              }));
+              const input = base({
+                accounts: withAcct ? [acct(), acct({ name: 'b', active: false, error: 'boom' })] : [],
+                activeName: withAcct ? 'work' : null,
+                tabs, perms: np ? [perm()] : [], queue: q(queue),
+              });
+              const m = buildTrayMenu(input);
+              checkShape(m);
+              walk(m, (it) => {
+                if (it.action?.kind === 'perm') assert.ok(['allow', 'deny'].includes(it.action.decision));
+              });
+              const labels = m.map((i) => i.label);
+              assert.equal(labels.some((l) => l?.startsWith('Агенты')), nt > 0);
+              assert.equal(labels.some((l) => l?.startsWith('Ждут ответа')), np + (nt > 0 ? nq : 0) > 0);
+              assert.equal(labels.some((l) => l?.startsWith('Очередь')), queue > 0);
+              assert.equal(labels.includes('Обновить лимиты'), withAcct);
+              assert.ok(!JSON.stringify(m).includes('@example.com'));
+            }
+});
+
+test('dispatch ignores unknown perm decisions', () => {
+  const calls = [];
+  const h = new Proxy({}, { get: (_, k) => (...a) => calls.push([k, ...a]) });
+  dispatchTrayAction({ kind: 'perm', id: 'p', decision: 'always' }, h);
+  assert.equal(calls.length, 0);
+  dispatchTrayAction({ kind: 'perm', id: 'p', decision: 'allow' }, h);
+  assert.deepEqual(calls, [['answer', 'p', 'allow']]);
+});
+
+function permSub(summary) {
+  const m = buildTrayMenu(base({ perms: [perm({ summary })], tabs: [tab(1, { status: 'waiting', statusText: 'разрешение: Bash' })] }));
+  return m.find((i) => i.submenu?.some((s) => s.action?.kind === 'perm')).submenu;
+}
+
+test('permission submenu', () => {
+  const ok = permSub('npm test');
+  assert.deepEqual(ok.map((s) => s.label ?? s.kind), ['npm test', 'separator', 'Отказать', 'Разрешить', 'separator', 'Открыть в CC Center']);
+  assert.equal(ok[0].enabled, false);
+  for (const bad of ['word '.repeat(60).trim(), 'x'.repeat(400), 'echo ghp_abcdefghijklmnop12']) {
+    const s = permSub(bad);
+    assert.ok(!s.some((i) => i.label === 'Разрешить'), bad.slice(0, 10));
+    assert.ok(s.some((i) => i.label === 'Отказать'));
+    const open = s[s.length - 1];
+    assert.equal(open.label, 'Открыть в CC Center');
+    assert.equal(open.sublabel, 'разрешить можно только там');
+    const ctx = s.filter((i) => i.enabled === false);
+    assert.ok(ctx.length <= 4 && ctx.every((i) => Array.from(i.label).length <= 70));
+  }
+});
+
+test('waiting tab with permission is listed once; question tab only focuses', () => {
+  const m = buildTrayMenu(base({
+    perms: [perm()],
+    tabs: [tab(1, { status: 'waiting', statusText: 'разрешение: Bash' }), tab(2, { status: 'waiting', statusText: 'вопрос: Ок?' })],
+  }));
+  const i = m.findIndex((x) => x.label === 'Ждут ответа · 2');
+  assert.ok(i >= 0);
+  const rows = m.slice(i + 1, m.findIndex((x, j) => j > i && x.kind === 'separator'));
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].action.kind, 'focusTab');
+  assert.equal(rows[1].submenu, undefined);
+  assert.equal(rows[1].label, 'tab 2: Ок?');
+});
+
+test('agents cap, team submenu, lead sublabel, glyph and word', () => {
+  const tabs = Array.from({ length: 8 }, (_, i) => tab(i + 1));
+  tabs[0] = tab(1, { agent: 'team-lead', team: { running: 2, total: 5, phase: 'Разработка', title: 't' } });
+  const m = buildTrayMenu(base({ tabs }));
+  const i = m.findIndex((x) => x.label === 'Агенты · 8');
+  assert.ok(i >= 0);
+  const rows = m.slice(i + 1, m.findIndex((x, j) => j > i && x.kind === 'separator'));
+  assert.equal(rows.length, 7);
+  assert.equal(rows[6].label, 'Ещё 2…');
+  assert.equal(rows[6].action.kind, 'show');
+  assert.equal(rows[0].label, '● tab 1 — работает');
+  assert.equal(rows[0].sublabel, 'главный программист · команда 2/5 · Разработка');
+  assert.deepEqual(rows[0].submenu.map((s) => s.action.kind), ['focusTab', 'openTeam']);
+  assert.equal(rows[1].action.kind, 'focusTab');
+});
+
+test('accounts radio', () => {
+  const m = buildTrayMenu(base({ accounts: [acct(), acct({ name: 'b', active: false, error: 'boom\nbad' })], activeName: 'work', queue: q(1) }));
+  const sub = m.find((x) => x.label === 'Аккаунты').submenu;
+  assert.equal(sub.filter((s) => s.checked).length, 1);
+  assert.equal(sub[1].enabled, false);
+  assert.equal(sub[1].sublabel, 'ошибка: boom bad');
+  assert.ok(m.some((x) => x.label === 'Очередь: 1 ждёт…'));
+});
+
+test('title', () => {
+  const t = (five, f) => trayTitle(base({ accounts: [acct({ five, forecast: f })], activeName: 'work' }));
+  const five = { pct: 72.4, locked: false, resetsAt: null };
+  assert.equal(t(five, null), '72%');
+  assert.equal(t(five, { minutesLeft: 40, untilReset: false, ratePerHour: 1 }), '72% · ~40м');
+  assert.equal(t(five, { minutesLeft: 59, untilReset: false, ratePerHour: 1 }), '72% · ~59м');
+  for (const ml of [60, 0, null]) assert.equal(t(five, { minutesLeft: ml, untilReset: false, ratePerHour: 1 }), '72%');
+  assert.equal(t(five, { minutesLeft: 40, untilReset: true, ratePerHour: 1 }), '72%');
+  assert.equal(t(null, null), '');
+  assert.equal(trayTitle(base()), '');
+});
+
+test('tooltip and attention', () => {
+  const input = base({
+    accounts: [acct()], activeName: 'work', perms: [perm()],
+    tabs: [tab(1), tab(2), tab(3, { status: 'waiting', statusText: 'ждёт тебя' })],
+  });
+  assert.equal(trayTooltip(input), 'CC Center — work · 5 ч 72% · ждут ответа: 2 · работают: 2');
+  assert.equal(trayAttention(input), true);
+  assert.equal(trayTooltip(base({ accounts: [acct()], activeName: 'work', tabs: [tab(1), tab(2)] })), 'CC Center — work · 5 ч 72% · работают: 2');
+  assert.equal(trayTooltip(base()), 'CC Center');
+  assert.equal(trayAttention(base()), false);
+});
+
+test('menuKey ignores undisplayed data', () => {
+  const a = base({ tabs: [{ ...tab(1), usage: { tokens: 1 } }] });
+  const b = base({ tabs: [{ ...tab(1), usage: { tokens: 999 } }] });
+  assert.equal(menuKey(buildTrayMenu(a)), menuKey(buildTrayMenu(b)));
+});
+
+test('throttle', () => {
+  let now = 0;
+  const timers = [];
+  const t = {
+    now: () => now,
+    setTimeout: (fn, ms) => { timers.push({ fn, at: now + ms }); return timers.length; },
+    clearTimeout: () => {},
+  };
+  let runs = 0;
+  const th = createThrottle(() => { runs++; }, 1000, t);
+  for (let i = 0; i < 5; i++) { now = i * 20; th(); }
+  assert.equal(runs, 1);
+  now = 1000;
+  timers.splice(0).forEach((x) => x.fn());
+  assert.equal(runs, 2);
+  now = 2500;
+  th();
+  assert.equal(runs, 3);
+});
