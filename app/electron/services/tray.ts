@@ -42,7 +42,7 @@ function iconOf(set: TrayMaskSet): NativeImage {
 }
 
 const trayTab = (t: TabInfo): TrayTab => ({
-  id: t.id, title: t.title, status: t.status, statusText: t.statusText, agent: t.agent,
+  id: t.id, title: t.title, status: t.status, statusText: t.statusText, agent: t.agent, warn: t.limitWarn,
   team: t.team ? { running: t.team.running, total: t.team.total, phase: t.team.phase, title: t.team.title } : null,
 });
 
@@ -104,7 +104,8 @@ export function createTray(deps: TrayDeps) {
     focusTab: (id) => deps.focusTab(id),
     openTeam: (id) => deps.openTeam(id),
     switchAccount: (name) => {
-      try { accounts.switchTo(name); } catch {}
+      // Restarts nothing: working tabs follow once quiet, the window offers the quiet ones.
+      try { accounts.switchTo(name); tabs.afterSwitch(); } catch {}
       // macOS already moved the radio check; rebuild even if the model did not change (switch failed).
       lastKey = '';
       refreshTray();

@@ -11,8 +11,8 @@ const api = {
   tabs: {
     list: invoke('tabs:list'), create: invoke('tabs:create'), close: invoke('tabs:close'), restart: invoke('tabs:restart'),
     setOption: invoke('tabs:setOption'), paste: invoke('tabs:paste'), stale: invoke('tabs:stale'),
-    restartStale: invoke('tabs:restartStale'), saved: invoke('tabs:saved'), backlog: invoke('tabs:backlog'),
-    onUpdate: on('tabs:update'), onAttention: on('tabs:attention'), onFocus: on('tabs:focus'),
+    restartStale: invoke('tabs:restartStale'), keepStale: invoke('tabs:keepStale'), saved: invoke('tabs:saved'), backlog: invoke('tabs:backlog'),
+    onUpdate: on('tabs:update'), onAttention: on('tabs:attention'), onFocus: on('tabs:focus'), onStaleOffer: on('tabs:staleOffer'),
   },
   pty: {
     write: (id: string, data: string) => ipcRenderer.send('pty:write', id, data),
