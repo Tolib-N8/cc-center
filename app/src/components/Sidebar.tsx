@@ -81,7 +81,7 @@ export function Sidebar() {
           </div>
         ))}
         <div className="proj muted" onClick={() => set({ newTabOpen: true, newTabCwd: null })}>
-          <Plus size={13} /> <span className="p-name">Новая вкладка…</span>
+          <Plus size={13} /> <span className="p-name">Новый агент…</span>
         </div>
       </div>
     </aside>
