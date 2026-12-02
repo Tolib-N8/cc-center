@@ -8,6 +8,7 @@ import { checkpointAction, runOptionLabel } from '../lib/teamLabels.ts';
 import { FlowMap } from '../components/team/FlowMap';
 import { Timeline } from '../components/team/Timeline';
 import { AgentFeed } from '../components/team/AgentFeed';
+import { Workspace } from '../components/team/Workspace';
 import { Phases, Tasks, Reviews } from '../components/team/parts';
 
 const LEAD_ASKED = 'Тимлид задал вопрос. Ответь в терминале';
@@ -98,6 +99,7 @@ export function TeamView({ tab }: { tab: TabInfo }) {
         ) : null}
       </div>
       {b ? <div className="tv-phases"><Phases b={b} asking={decisionText != null} /></div> : null}
+      {b ? <Workspace tabId={tab.id} board={b} /> : null}
 
       {tl && agents.length ? (
         <>
