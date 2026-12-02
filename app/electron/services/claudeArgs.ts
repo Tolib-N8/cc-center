@@ -49,39 +49,48 @@ function real(p: string): string {
 
 // ---------- project agents named team-lead ----------
 
-// Claude Code resolves `--agent` by the frontmatter `name:`, not by the file name, so every agent
-// file of a project `.claude/agents` (subfolders too) is checked. Bounded and hardened like the
-// /team workspace reads: regular files only (lstat; symlinks are not followed), opened with
-// O_NOFOLLOW and the fd checked against the lstat, at most AGENT_SCAN_BYTES read per file (the
-// frontmatter is at the top, so a padded file is still checked), at most AGENT_SCAN_FILES agent
-// files and AGENT_SCAN_ENTRIES directory entries in all.
+// Claude Code resolves `--agent` by the frontmatter `name:`, not by the file name, and it follows
+// symlinks. So every agent file of a project `.claude/agents` (subfolders too) is checked, and the
+// check fails closed: anything it cannot see completely counts as an override.
+// - A file blocks when its name is team-lead.md or its first AGENT_SCAN_BYTES contain `team-lead`
+//   anywhere (case-insensitive; YAML hex escapes and `\`-newline continuations decoded too). No
+//   YAML parsing: block scalars, quotes, tags, flow mappings and duplicate keys all still match.
+// - Symlinked files are resolved (realpath) and read like regular files: opened with O_NOFOLLOW and
+//   the fd checked against the stat of the link target.
+// - Refused outright (the path is returned): a symlinked directory, a dangling or unreadable entry,
+//   a directory deeper than AGENT_SCAN_DEPTH, a file larger than AGENT_SCAN_BYTES whose frontmatter
+//   does not close within them, and more than AGENT_SCAN_FILES agent files or AGENT_SCAN_ENTRIES
+//   directory entries in all (the agents dir is returned).
 export const AGENT_SCAN_FILES = 50;
 export const AGENT_SCAN_ENTRIES = 500;
 export const AGENT_SCAN_BYTES = 64 * 1024;
-const AGENT_SCAN_DEPTH = 3;
+export const AGENT_SCAN_DEPTH = 3;
 
-// The `name:` of a markdown agent's YAML frontmatter (key case-insensitive, any spacing, quoted or
-// not), or null. Only the frontmatter block counts; an unclosed one runs to the end of the text.
-export function frontmatterName(text: string): string | null {
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
-  if (lines[0]?.trim() !== '---') return null;
-  for (let k = 1; k < lines.length; k++) {
-    const line = lines[k];
-    if (line.trim() === '---') break;
-    const m = /^\s*name\s*:\s*(.*?)\s*$/i.exec(line);
-    if (!m) continue;
-    let v = m[1];
-    const q = /^(["'])(.*)\1(?:\s+#.*)?$/.exec(v);
-    if (q) v = q[2];
-    else v = v.replace(/\s+#.*$/, '');
-    return v.trim();
-  }
-  return null;
+const LEAD_TEXT = /team-lead/i;
+// YAML double-quoted escapes (\x2d, \u002d, \U0000002d) and escaped line breaks, so an escaped
+// name is matched too. Applied to a copy; the raw text is matched as well.
+function unescapeYaml(text: string): string {
+  return text
+    .replace(/\\\r?\n[ \t]*/g, '')
+    .replace(/\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))/g, (m, a, b, c) => {
+      const cp = parseInt(a ?? b ?? c, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    });
+}
+export const mentionsLead = (text: string): boolean => LEAD_TEXT.test(text) || LEAD_TEXT.test(unescapeYaml(text));
+
+// The frontmatter (if any) is closed within `head`: starts with `---` and a later `---` line.
+function frontmatterClosed(head: string): boolean {
+  const lines = head.replace(/^\uFEFF/, '').split(/\r?\n/);
+  if (lines[0]?.trim() !== '---') return false;
+  return lines.slice(1, -1).some((l) => l.trim() === '---');
 }
 
-const isLeadName = (name: string | null) => name !== null && name.toLowerCase() === LEAD_AGENT;
+type Head = { text: string; complete: boolean };
 
-function readHead(file: string, st: fs.Stats): string | null {
+// The first AGENT_SCAN_BYTES of `file` (already resolved, no symlink), or null when it cannot be
+// read or is not the file `st` describes. complete = the whole file was read.
+function readHead(file: string, st: fs.Stats): Head | null {
   let fd: number | null = null;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -89,7 +98,7 @@ function readHead(file: string, st: fs.Stats): string | null {
     if (!f.isFile() || f.ino !== st.ino || f.dev !== st.dev) return null;
     const buf = Buffer.alloc(Math.min(f.size, AGENT_SCAN_BYTES));
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
-    return buf.subarray(0, n).toString('utf8');
+    return { text: buf.subarray(0, n).toString('utf8'), complete: f.size <= AGENT_SCAN_BYTES };
   } catch {
     return null;
   } finally {
@@ -97,27 +106,43 @@ function readHead(file: string, st: fs.Stats): string | null {
   }
 }
 
-// An agent file under `agentsDir` whose frontmatter name is team-lead (skipping `skipReal`, the
-// user's own file). Past the caps the scan fails closed: the dir itself is returned, so a folder
-// padded with files cannot hide one.
+// The first agent file under `agentsDir` that is or may be a team-lead (skipping `skipReal`, the
+// user's own file, by realpath), or the path the scan had to refuse; null = nothing found. A
+// missing agents dir (or a file in its place) is not an override.
 export function findLeadByName(agentsDir: string, skipReal: string | null = null): string | null {
   let count = 0, entries = 0;
   const walk = (dir: string, depth: number): string | null => {
     let names: string[];
-    try { names = fs.readdirSync(dir).sort(); } catch { return null; }
+    try { names = fs.readdirSync(dir).sort(); } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      return depth === 0 && (code === 'ENOENT' || code === 'ENOTDIR') ? null : dir;
+    }
     for (const n of names) {
       if (++entries > AGENT_SCAN_ENTRIES) return agentsDir;
       const p = path.join(dir, n);
       let st: fs.Stats;
-      try { st = fs.lstatSync(p); } catch { continue; }
+      let file = p;
+      try {
+        st = fs.lstatSync(p);
+        if (st.isSymbolicLink()) {
+          file = fs.realpathSync(p);
+          st = fs.statSync(file);
+          if (st.isDirectory()) return p; // a linked folder: refused, not followed
+        }
+      } catch { return p; } // unreadable or dangling
       if (st.isDirectory()) {
-        if (depth < AGENT_SCAN_DEPTH) { const hit = walk(p, depth + 1); if (hit) return hit; }
+        if (depth >= AGENT_SCAN_DEPTH) return p;
+        const hit = walk(p, depth + 1);
+        if (hit) return hit;
         continue;
       }
       if (!st.isFile() || !n.toLowerCase().endsWith('.md')) continue;
       if (++count > AGENT_SCAN_FILES) return agentsDir;
       if (skipReal && real(p) === skipReal) continue;
-      if (isLeadName(frontmatterName(readHead(p, st) ?? ''))) return p;
+      if (n.toLowerCase() === `${LEAD_AGENT}.md`) return p;
+      const head = readHead(file, st);
+      if (!head || mentionsLead(head.text)) return p;
+      if (!head.complete && !frontmatterClosed(head.text)) return p;
     }
     return null;
   };

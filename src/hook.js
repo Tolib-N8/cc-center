@@ -37,8 +37,30 @@ export function toolSummary(name = '', input = {}) {
   return permissionSummary(name, input).summary;
 }
 
-// The summary plus `exact`: true only when it is the picked field itself, unmodified — a string
-// with no CR/LF/tab, no $HOME → ~ rewrite, no whitespace collapsed or trimmed, under 400 chars.
+// Tools whose summary can be exact: the field shown, and every other input key allowed next to it
+// (with the type it must have). Those keys only describe or narrow what the shown field does. Any
+// other key (Bash `dangerouslyDisableSandbox`, `run_in_background`; Grep/Glob `path`…) or any
+// other tool → not exact, so the tray never allows something whose effect is partly hidden.
+const EXACT_TOOLS = new Map([
+  ['Bash', { main: 'command', extra: new Map([['description', 'string'], ['timeout', 'number']]) }],
+  ['Read', { main: 'file_path', extra: new Map([['offset', 'number'], ['limit', 'number']]) }],
+  ['WebSearch', { main: 'query', extra: new Map() }],
+]);
+
+function exactShape(name, i) {
+  const spec = EXACT_TOOLS.get(name);
+  if (!spec || Array.isArray(i) || typeof i[spec.main] !== 'string') return false;
+  for (const k of Object.keys(i)) {
+    if (k === spec.main) continue;
+    const type = spec.extra.get(k);
+    if (!type || typeof i[k] !== type || (type === 'number' && !Number.isFinite(i[k]))) return false;
+  }
+  return true;
+}
+
+// The summary plus `exact`: true only when the tool and all its input keys are whitelisted
+// (EXACT_TOOLS) and the summary is the tool's main field itself, unmodified — a string with no
+// CR/LF/tab, no $HOME → ~ rewrite, no whitespace collapsed or trimmed, under 400 chars.
 // The tray offers "allow" only for exact summaries (what the user reads is what runs).
 export function permissionSummary(name = '', input = {}) {
   const i = input && typeof input === 'object' ? input : {};
@@ -47,7 +69,8 @@ export function permissionSummary(name = '', input = {}) {
   let text = typeof pick === 'string' ? pick : JSON.stringify(i);
   if (home) text = text.split(home + '/').join('~/'); // shorter, and no user name on screen
   const summary = text.replace(/\s+/g, ' ').trim().slice(0, SUMMARY_MAX);
-  const exact = typeof pick === 'string' && !/[\r\n\t]/.test(pick) && pick.length < SUMMARY_MAX && summary === pick;
+  const exact = exactShape(name, i) && pick === i[EXACT_TOOLS.get(name).main]
+    && !/[\r\n\t]/.test(pick) && pick.length < SUMMARY_MAX && summary === pick;
   return { summary, exact };
 }
 

@@ -104,6 +104,24 @@ test('permission message: exact only for an unmodified short string field', asyn
   assert.equal(ex('Bash', { command: 42 }), false);            // not a string
   assert.equal(ex('Thing', { other: 'x' }), false);            // JSON of the whole input
   assert.equal(ex('Bash', {}), false);
+  // Per-tool key whitelist (round 2): any key the summary does not account for → not exact.
+  assert.equal(ex('Bash', { command: 'ls', description: 'List files' }), true);
+  assert.equal(ex('Bash', { command: 'ls', description: 'List files', timeout: 60000 }), true);
+  assert.equal(ex('Bash', { command: 'ls', dangerouslyDisableSandbox: true }), false);
+  assert.equal(ex('Bash', { command: 'ls', dangerouslyDisableSandbox: false }), false);
+  assert.equal(ex('Bash', { command: 'ls', run_in_background: true }), false);
+  assert.equal(ex('Bash', { command: 'ls', timeout: '60000' }), false);         // wrong type
+  assert.equal(ex('Bash', { command: 'ls', timeout: Infinity }), false);
+  assert.equal(ex('Bash', { description: 'ls' }), false);                       // no main field
+  assert.equal(ex('Read', { file_path: '/etc/hosts', offset: 10, limit: 20 }), true);
+  assert.equal(ex('Read', { file_path: '/etc/hosts', pages: '1-3' }), false);
+  assert.equal(ex('WebSearch', { query: 'node pty' }), true);
+  assert.equal(ex('WebSearch', { query: 'node pty', allowed_domains: ['x.com'] }), false);
+  assert.equal(ex('Grep', { pattern: 'password', path: '/etc' }), false);
+  assert.equal(ex('Grep', { pattern: 'TODO' }), false);                         // tool not whitelisted
+  assert.equal(ex('Glob', { pattern: '**/*.ts' }), false);
+  assert.equal(ex('WebFetch', { url: 'https://example.com', prompt: 'x' }), false);
+  assert.equal(ex('Bash', JSON.parse('{"command":"ls","__proto__":{"x":1}}')), false);
   if (home) {
     const p = permissionSummary('Read', { file_path: `${home}/a.txt` });
     assert.deepEqual(p, { summary: '~/a.txt', exact: false });  // $HOME rewrite

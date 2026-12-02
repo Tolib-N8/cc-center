@@ -235,9 +235,10 @@ function contextRows(text: string): { rows: string[]; truncated: boolean } {
   return { rows, truncated: rest.length > 0 };
 }
 
-// Tools whose one-line summary is their whole effective input (the command, the path, the query).
-// For Write/Edit/MCP/Agent… the summary hides the payload, so the tray never allows them.
-const ALLOW_TOOLS = new Set(['Bash', 'Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']);
+// Tools whose one-line summary is their whole effective input (the command, the path, the query);
+// must match EXACT_TOOLS in src/hook.js. For Write/Edit/MCP/Agent… the summary hides the payload,
+// and for Grep/Glob/WebFetch it hides the search path or the prompt, so the tray never allows them.
+const ALLOW_TOOLS = new Set(['Bash', 'Read', 'WebSearch']);
 
 function permItem(p: TrayPerm): TrayItem {
   const { text: summary, redacted } = sanitize(p.summary);

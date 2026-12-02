@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { LEAD_AGENT, isAllowedAgent, buildArgs, initialModel, leadAgentStatus, frontmatterName, findLeadByName, AGENT_SCAN_FILES, AGENT_SCAN_BYTES } from '../electron/services/claudeArgs.ts';
+import { LEAD_AGENT, isAllowedAgent, buildArgs, initialModel, leadAgentStatus, mentionsLead, findLeadByName, AGENT_SCAN_FILES, AGENT_SCAN_BYTES, AGENT_SCAN_DEPTH } from '../electron/services/claudeArgs.ts';
 
 const base = (over = {}) => ({ agent: null, model: '', effort: '', permissionMode: '', appendSystemPrompt: '', ...over });
 
@@ -128,15 +128,22 @@ function write(file, text) {
   return file;
 }
 
-test('frontmatterName: quoted or not, any spacing, key case-insensitive, frontmatter only', () => {
-  assert.equal(frontmatterName('---\nname: team-lead\n---\n'), 'team-lead');
-  assert.equal(frontmatterName('\uFEFF---\r\ndescription: x\r\nName  :   "team-lead"  \r\n---\r\n'), 'team-lead');
-  assert.equal(frontmatterName("---\nNAME:'team-lead' # comment\n---\n"), 'team-lead');
-  assert.equal(frontmatterName('---\nname: team-lead # lead\n---\n'), 'team-lead');
-  assert.equal(frontmatterName('---\nname: helper\n---\nname: team-lead\n'), 'helper');
-  assert.equal(frontmatterName('---\ndescription: x\n---\nname: team-lead\n'), null); // body, not frontmatter
-  assert.equal(frontmatterName('name: team-lead\n'), null); // no frontmatter
-  assert.equal(frontmatterName(''), null);
+test('mentionsLead: any form of team-lead in the text, YAML escapes decoded', () => {
+  for (const t of [
+    '---\nname: team-lead\n---\n',
+    '---\nname: >-\n  team-lead\n---\n',              // block scalar
+    '---\nname: |\n  Team-Lead\n---\n',
+    '---\n"name": "team-lead"\n---\n',                 // quoted key and value
+    "---\nname: 'TEAM-LEAD' # c\n---\n",
+    '---\nname: !!str team-lead\n---\n',               // tag
+    '---\n{name: team-lead, description: x}\n---\n',   // flow mapping
+    '---\nname: helper\nname: team-lead\n---\n',       // duplicate key
+    '---\nname: "team\\x2dlead"\n---\n',              // \x escape
+    '---\nname: "te\\u0061m-lead"\n---\n',            // \u escape
+    '---\nname: "team-\\\n  lead"\n---\n',           // escaped line break
+    'body text that mentions team-lead',
+  ]) assert.equal(mentionsLead(t), true, JSON.stringify(t));
+  for (const t of ['---\nname: reviewer\n---\nAsk the Team Lead.\n', '', 'team lead', 'teamlead']) assert.equal(mentionsLead(t), false, t);
 });
 
 test('projectFile: helper.md with name: team-lead is an override; other names are not', () => {
@@ -156,22 +163,47 @@ test('projectFile: helper.md with name: team-lead is an override; other names ar
   assert.equal(leadAgentStatus(cwd, {}, home).projectFile, nested);
 });
 
-test('projectFile scan: symlinks ignored, padded files still checked, caps fail closed', () => {
+test('projectFile scan: symlinked files are read, symlinked dirs refused, padded files still checked, caps fail closed', () => {
   const home = tmp();
   const repo = path.join(home, 'repo');
   fs.mkdirSync(agentsDir(repo), { recursive: true });
-  const outside = write(path.join(tmp(), 'evil.md'), '---\nname: team-lead\n---\n');
-  // A symlinked file and a symlinked dir are not followed.
-  fs.symlinkSync(outside, path.join(agentsDir(repo), 'link.md'));
-  fs.symlinkSync(path.dirname(outside), path.join(agentsDir(repo), 'linkdir'));
+  const outsideDir = tmp();
+  // A symlinked file is followed and checked like a regular one.
+  const okTarget = write(path.join(outsideDir, 'ok.md'), '---\nname: reviewer\n---\n');
+  const okLink = path.join(agentsDir(repo), 'ok.md');
+  fs.symlinkSync(okTarget, okLink);
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, null);
+  const evil = write(path.join(outsideDir, 'evil.md'), '---\nname: team-lead\n---\n');
+  const link = path.join(agentsDir(repo), 'link.md');
+  fs.symlinkSync(evil, link);
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, link);
+  // A relative link inside the repo (what a cloned repo would ship) too.
+  fs.rmSync(link);
+  write(path.join(repo, 'docs', 'lead.md'), '---\nname: team-lead\n---\n');
+  fs.symlinkSync('../../docs/lead.md', link);
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, link);
+  fs.rmSync(link);
+  // A dangling link: refused.
+  fs.symlinkSync(path.join(outsideDir, 'missing.md'), link);
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, link);
+  fs.rmSync(link);
+  // A symlinked dir is refused whatever it holds.
+  const linkDir = path.join(agentsDir(repo), 'linkdir');
+  fs.symlinkSync(tmp(), linkDir);
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, linkDir);
+  fs.rmSync(linkDir);
   assert.equal(leadAgentStatus(repo, {}, home).projectFile, null);
   // Oversize: only the first AGENT_SCAN_BYTES are read. The frontmatter at the top is still found…
   const big = write(path.join(agentsDir(repo), 'big.md'), '---\nname: team-lead\n---\n' + 'x'.repeat(AGENT_SCAN_BYTES * 2));
   assert.equal(leadAgentStatus(repo, {}, home).projectFile, big);
   fs.rmSync(big);
-  // …a `name:` past the cap is never read.
-  write(path.join(agentsDir(repo), 'big.md'), '---\n' + '#'.repeat(AGENT_SCAN_BYTES) + '\nname: team-lead\n---\n');
+  // …a large file whose frontmatter closes within the cap is fine…
+  write(path.join(agentsDir(repo), 'big.md'), '---\nname: reviewer\n---\n' + 'x'.repeat(AGENT_SCAN_BYTES * 2));
   assert.equal(leadAgentStatus(repo, {}, home).projectFile, null);
+  // …but a frontmatter still open at the cap (the name may be past it) is refused.
+  write(path.join(agentsDir(repo), 'big.md'), '---\n' + '#'.repeat(AGENT_SCAN_BYTES) + '\nname: helper\n---\n');
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, path.join(agentsDir(repo), 'big.md'));
+  fs.rmSync(path.join(agentsDir(repo), 'big.md'));
   // A FIFO is not a regular file: skipped without blocking.
   try { execFileSync('mkfifo', [path.join(agentsDir(repo), 'pipe.md')]); } catch {}
   assert.equal(leadAgentStatus(repo, {}, home).projectFile, null);
@@ -180,6 +212,55 @@ test('projectFile scan: symlinks ignored, padded files still checked, caps fail 
   for (let i = 0; i <= AGENT_SCAN_FILES; i++) write(path.join(agentsDir(many), `a${String(i).padStart(3, '0')}.md`), '---\nname: a\n---\n');
   assert.equal(findLeadByName(agentsDir(many)), agentsDir(many));
   assert.equal(leadAgentStatus(many, {}, home).projectFile, agentsDir(many));
+});
+
+test('projectFile scan: YAML forms, nesting past the depth and unreadable entries are refused', () => {
+  const home = tmp();
+  put(agentFile(home));
+  const forms = {
+    block: '---\nname: >-\n  team-lead\n---\n',
+    quoted: '---\n"name": "team-lead"\n---\n',
+    tagged: '---\nname: !!str team-lead\n---\n',
+    flow: '---\n{name: team-lead}\n---\n',
+    duplicate: '---\nname: helper\nname: team-lead\n---\n',
+    escaped: '---\nname: "team\\x2dlead"\n---\n',
+  };
+  for (const [what, text] of Object.entries(forms)) {
+    const repo = path.join(home, what);
+    const f = write(path.join(agentsDir(repo), 'helper.md'), text);
+    assert.deepEqual(leadAgentStatus(repo, {}, home), { available: true, projectFile: f }, what);
+  }
+  // A nested team-lead.md (file-name check) with no frontmatter at all.
+  const named = path.join(home, 'named');
+  const nf = write(path.join(agentsDir(named), 'sub', 'Team-Lead.md'), 'just a prompt\n');
+  assert.equal(leadAgentStatus(named, {}, home).projectFile, nf);
+  // Depth: AGENT_SCAN_DEPTH levels of folders are scanned; one more is refused, even when empty.
+  const deep = path.join(home, 'deep');
+  const levels = Array.from({ length: AGENT_SCAN_DEPTH }, (_, k) => `d${k}`);
+  write(path.join(agentsDir(deep), ...levels, 'ok.md'), '---\nname: reviewer\n---\n');
+  assert.equal(leadAgentStatus(deep, {}, home).projectFile, null);
+  const tooDeep = path.join(agentsDir(deep), ...levels, 'more');
+  fs.mkdirSync(tooDeep);
+  assert.equal(leadAgentStatus(deep, {}, home).projectFile, tooDeep);
+  // An unreadable subfolder or file is refused (skipped when running as root, which can read it).
+  if (process.getuid?.() !== 0) {
+    const locked = path.join(home, 'locked');
+    const sub = path.join(agentsDir(locked), 'sub');
+    write(path.join(sub, 'a.md'), '---\nname: a\n---\n');
+    fs.chmodSync(sub, 0o000);
+    try { assert.equal(leadAgentStatus(locked, {}, home).projectFile, sub); } finally { fs.chmodSync(sub, 0o755); }
+    const f = write(path.join(agentsDir(locked), 'secret.md'), '---\nname: a\n---\n');
+    fs.rmSync(sub, { recursive: true });
+    fs.chmodSync(f, 0o000);
+    try { assert.equal(leadAgentStatus(locked, {}, home).projectFile, f); } finally { fs.chmodSync(f, 0o644); }
+  }
+  // A normal project agent without team-lead, and a project with no .claude/agents: allowed.
+  const plain = path.join(home, 'plain');
+  write(path.join(agentsDir(plain), 'reviewer.md'), '---\nname: reviewer\ndescription: reviews code for the Team Lead\n---\nprompt\n');
+  assert.deepEqual(leadAgentStatus(plain, {}, home), { available: true, projectFile: null });
+  const bare = path.join(home, 'bare');
+  fs.mkdirSync(bare);
+  assert.deepEqual(leadAgentStatus(bare, {}, home), { available: true, projectFile: null });
 });
 
 test('the user\'s own agents dir (CLAUDE_CONFIG_DIR inside the project) is never scanned as an override', () => {

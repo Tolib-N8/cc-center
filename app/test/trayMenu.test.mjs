@@ -207,7 +207,7 @@ test('throttle', () => {
 
 // ---------- Разрешить only for exact summaries of whitelisted tools (round 1 fix) ----------
 
-test('Разрешить: only exact + Bash/Read/Glob/Grep/WebSearch/WebFetch; everything else → Отказать + Открыть', async () => {
+test('Разрешить: only exact + Bash/Read/WebSearch with whitelisted keys; everything else → Отказать + Открыть', async () => {
   const { permissionSummary } = await import('../../src/hook.js');
   const home = process.env.HOME || '/Users/someone';
   const fromHook = (toolName, input) => ({ toolName, ...permissionSummary(toolName, input) });
@@ -223,9 +223,10 @@ test('Разрешить: only exact + Bash/Read/Glob/Grep/WebSearch/WebFetch; e
   const ok = fromHook('Bash', { command: 'npm test' });
   assert.equal(ok.exact, true);
   assert.ok(hasAllow(permSub(ok.summary, ok)));
-  for (const [tool, input] of [['Read', { file_path: '/etc/hosts' }], ['Glob', { pattern: '**/*.ts' }], ['Grep', { pattern: 'TODO' }],
-    ['WebSearch', { query: 'node pty' }], ['WebFetch', { url: 'https://example.com', prompt: 'x' }]]) {
+  for (const [tool, input] of [['Read', { file_path: '/etc/hosts' }], ['Read', { file_path: '/etc/hosts', offset: 10, limit: 50 }],
+    ['Bash', { command: 'npm test', description: 'Run tests' }], ['WebSearch', { query: 'node pty' }]]) {
     const p = fromHook(tool, input);
+    assert.equal(p.exact, true, tool);
     assert.ok(hasAllow(permSub(p.summary, p)), tool);
   }
   const cases = {
@@ -237,6 +238,15 @@ test('Разрешить: only exact + Bash/Read/Glob/Grep/WebSearch/WebFetch; e
     'Edit': fromHook('Edit', { file_path: '/tmp/x.js', old_string: 'a', new_string: 'b' }),
     'MCP tool': fromHook('mcp__srv__do', { query: 'x' }),
     '$HOME-rewritten path': fromHook('Read', { file_path: `${home}/notes.txt` }),
+    'Grep with a hidden path': fromHook('Grep', { pattern: 'password', path: '/etc' }),
+    'Grep': fromHook('Grep', { pattern: 'TODO' }),
+    'Glob': fromHook('Glob', { pattern: '**/*.ts' }),
+    'WebFetch': fromHook('WebFetch', { url: 'https://example.com', prompt: 'x' }),
+    'Bash outside the sandbox': fromHook('Bash', { command: 'ls', dangerouslyDisableSandbox: true }),
+    'Bash in the background': fromHook('Bash', { command: 'ls', run_in_background: true }),
+    // The tray's own whitelist, even if a hook marked these exact.
+    'Grep marked exact': { toolName: 'Grep', summary: 'TODO', exact: true },
+    'WebFetch marked exact': { toolName: 'WebFetch', summary: 'https://example.com', exact: true },
     'old hook (no exact)': { toolName: 'Bash', summary: 'npm test', exact: undefined },
     'exact=false': { toolName: 'Bash', summary: 'npm test', exact: false },
     'exact as a string': { toolName: 'Bash', summary: 'npm test', exact: 'true' },
