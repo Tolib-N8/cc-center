@@ -14,9 +14,13 @@ export interface Activity {
   lastWriteAt: number;       // last transcript line of the lead or any subagent, ms
   now: number;
   statusSince?: number;      // when the status began; caps `starting` (see STARTING_MAX_MS)
+  lastInputAt?: number;      // last keyboard input sent to the PTY (tabs.write), ms; 0/undefined = none
 }
 
 export const QUIET_GRACE_MS = 20_000;
+// Typing (or Enter right before UserPromptSubmit arrives) keeps the tab busy this long: a restart
+// would clear the screen and lose the typed prompt or the turn just submitted.
+export const INPUT_GRACE_MS = 20_000;
 // Without the status hooks a tab never leaves `starting`; past this the other signals decide.
 export const STARTING_MAX_MS = 60_000;
 
@@ -35,9 +39,15 @@ export function quietReason(a: Activity): string | null {
   if (a.pendingPerms > 0) return 'ждёт разрешения';
   if (a.runningAgents > 0) return `работают агенты: ${a.runningAgents}`;
   if (a.pendingBackground > 0) return 'фоновая задача';
+  if (a.lastInputAt && a.now - a.lastInputAt < INPUT_GRACE_MS) return 'печатает';
   if (a.now - a.lastWriteAt < QUIET_GRACE_MS) return 'только что работал';
   return null;
 }
+
+// Replies the terminal emulator sends by itself (focus in/out, cursor position, device attributes,
+// mode and OSC/DCS reports): not the user typing, so they do not count as input.
+const TERMINAL_REPLY = /^(?:\x1b\[[IO]|\x1b\[\d+;\d+R|\x1b\[[?>=]?[\d;]*c|\x1b\[\??[\d;]*\$y|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\)+$/;
+export const isUserInput = (data: string) => data.length > 0 && !TERMINAL_REPLY.test(data);
 
 export const isQuiet = (a: Activity) => quietReason(a) === null;
 
@@ -50,6 +60,7 @@ export function refusalText(reason: string): string {
     case 'ждёт разрешения': return 'Вкладка ждёт разрешения. Сначала ответь на запрос.';
     case 'фоновая задача': return 'Идёт фоновая задача. Дождись, пока закончится.';
     case 'только что работал': return 'Claude только что работал. Подожди несколько секунд.';
+    case 'печатает': return 'В терминале набирается сообщение. Отправь или сотри его и подожди несколько секунд.';
     default: return `Вкладка ещё работает (${reason}). Дождись, пока закончит.`;
   }
 }
@@ -89,6 +100,14 @@ export function deferredAction(t: RestartInput & { pending: boolean }): 'fire' |
   return 'fire';
 }
 export const shouldFireDeferred = (t: RestartInput & { pending: boolean }) => deferredAction(t) === 'fire';
+
+// A restart of an agent tab whose folder now refuses `--agent team-lead` (project override, no user
+// agent): the check runs before anything is killed. 'spawn' = not blocked; 'keep' = blocked while
+// claude still runs, so the healthy session stays; 'refuse' = blocked and nothing runs (show why).
+export function restartPlan(i: { blocked: boolean; hasProc: boolean }): 'spawn' | 'keep' | 'refuse' {
+  if (!i.blocked) return 'spawn';
+  return i.hasProc ? 'keep' : 'refuse';
+}
 
 export function switchPlan(tabs: { id: string; stale: boolean; quiet: boolean }[]): { restartNow: string[]; deferred: string[] } {
   const restartNow: string[] = [];

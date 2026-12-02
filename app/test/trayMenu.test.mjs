@@ -13,7 +13,7 @@ const acct = (over = {}) => ({
   error: null, ...over,
 });
 const tab = (i, over = {}) => ({ id: `t${i}`, title: `tab ${i}`, status: 'working', statusText: '', agent: null, team: null, ...over });
-const perm = (over = {}) => ({ id: 'p1', tabId: 't1', tabTitle: 'tab 1', toolName: 'Bash', summary: 'npm test', alwaysLabel: null, at: 1, ...over });
+const perm = (over = {}) => ({ id: 'p1', tabId: 't1', tabTitle: 'tab 1', toolName: 'Bash', summary: 'npm test', alwaysLabel: null, at: 1, exact: true, ...over });
 const base = (over = {}) => ({ accounts: [], activeName: null, tabs: [], perms: [], queue: [], now: 0, ...over });
 const q = (n) => Array.from({ length: n }, (_, i) => ({ id: `q${i}`, status: 'waiting' }));
 
@@ -95,8 +95,8 @@ test('dispatch ignores unknown perm decisions', () => {
   assert.deepEqual(calls, [['answer', 'p', 'allow']]);
 });
 
-function permSub(summary) {
-  const m = buildTrayMenu(base({ perms: [perm({ summary })], tabs: [tab(1, { status: 'waiting', statusText: 'разрешение: Bash' })] }));
+function permSub(summary, over = {}) {
+  const m = buildTrayMenu(base({ perms: [perm({ summary, ...over })], tabs: [tab(1, { status: 'waiting', statusText: 'разрешение: Bash' })] }));
   return m.find((i) => i.submenu?.some((s) => s.action?.kind === 'perm')).submenu;
 }
 
@@ -203,4 +203,45 @@ test('throttle', () => {
   now = 2500;
   th();
   assert.equal(runs, 3);
+});
+
+// ---------- Разрешить only for exact summaries of whitelisted tools (round 1 fix) ----------
+
+test('Разрешить: only exact + Bash/Read/Glob/Grep/WebSearch/WebFetch; everything else → Отказать + Открыть', async () => {
+  const { permissionSummary } = await import('../../src/hook.js');
+  const home = process.env.HOME || '/Users/someone';
+  const fromHook = (toolName, input) => ({ toolName, ...permissionSummary(toolName, input) });
+  const hasAllow = (s) => s.some((i) => i.label === 'Разрешить');
+  const denyOnly = (s, what) => {
+    assert.ok(!hasAllow(s), what);
+    assert.ok(s.some((i) => i.label === 'Отказать'), what);
+    const open = s[s.length - 1];
+    assert.equal(open.label, 'Открыть в CC Center', what);
+    assert.equal(open.sublabel, 'разрешить можно только там', what);
+  };
+  // Exact short Bash from the hook → Разрешить.
+  const ok = fromHook('Bash', { command: 'npm test' });
+  assert.equal(ok.exact, true);
+  assert.ok(hasAllow(permSub(ok.summary, ok)));
+  for (const [tool, input] of [['Read', { file_path: '/etc/hosts' }], ['Glob', { pattern: '**/*.ts' }], ['Grep', { pattern: 'TODO' }],
+    ['WebSearch', { query: 'node pty' }], ['WebFetch', { url: 'https://example.com', prompt: 'x' }]]) {
+    const p = fromHook(tool, input);
+    assert.ok(hasAllow(permSub(p.summary, p)), tool);
+  }
+  const cases = {
+    'multi-line Bash': fromHook('Bash', { command: 'grep -r TODO src\nnode scripts/x.js' }),
+    'Bash with tab': fromHook('Bash', { command: 'echo a\tb' }),
+    'Bash with CR': fromHook('Bash', { command: 'ls\rrm -rf x' }),
+    'Bash, doubled space': fromHook('Bash', { command: 'echo  a' }),
+    'Write': fromHook('Write', { file_path: '/tmp/x.sh', content: 'rm -rf ~' }),
+    'Edit': fromHook('Edit', { file_path: '/tmp/x.js', old_string: 'a', new_string: 'b' }),
+    'MCP tool': fromHook('mcp__srv__do', { query: 'x' }),
+    '$HOME-rewritten path': fromHook('Read', { file_path: `${home}/notes.txt` }),
+    'old hook (no exact)': { toolName: 'Bash', summary: 'npm test', exact: undefined },
+    'exact=false': { toolName: 'Bash', summary: 'npm test', exact: false },
+    'exact as a string': { toolName: 'Bash', summary: 'npm test', exact: 'true' },
+  };
+  for (const [what, p] of Object.entries(cases)) denyOnly(permSub(p.summary, p), what);
+  // The rewrite really happened (so the case above is about it, not about the tool).
+  assert.equal(cases['$HOME-rewritten path'].summary, '~/notes.txt');
 });

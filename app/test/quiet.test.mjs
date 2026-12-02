@@ -9,7 +9,7 @@ import path from 'node:path';
 import {
   QUIET_GRACE_MS, STARTING_MAX_MS, FLAP_WINDOW_MS, quietReason, isQuiet, refusalText, restartConfirmText, restartDecision, deferredAction,
   shouldFireDeferred, switchPlan, oldAccountWarning, blockedUntil, usable, pickUsable, nextUsableAt, limitHit, limitDecision,
-  resumeDecision, takeResumePrompt,
+  resumeDecision, takeResumePrompt, INPUT_GRACE_MS, isUserInput, restartPlan,
 } from '../electron/services/quiet.ts';
 import { TeamTracker } from '../electron/services/team.ts';
 import { buildTrayMenu } from '../electron/services/trayMenu.ts';
@@ -283,4 +283,46 @@ test('the resume prompt goes out at most once per pause', () => {
   assert.equal(takeResumePrompt(pause), false);
   assert.equal(takeResumePrompt(null), false);
   assert.equal(takeResumePrompt({ prompted: false }), true, 'a new pause gets its own prompt');
+});
+
+// ---------- input in the terminal (round 1 fix) ----------
+
+test('quietReason: keyboard input within INPUT_GRACE_MS is not quiet, after it is (boundary)', () => {
+  assert.ok(INPUT_GRACE_MS >= QUIET_GRACE_MS);
+  assert.equal(quietReason(act({ lastInputAt: NOW })), 'печатает');
+  assert.equal(quietReason(act({ lastInputAt: NOW - INPUT_GRACE_MS + 1 })), 'печатает');
+  assert.equal(quietReason(act({ lastInputAt: NOW - INPUT_GRACE_MS })), null);
+  assert.equal(quietReason(act({ lastInputAt: NOW - INPUT_GRACE_MS - 5_000 })), null);
+  // No input recorded (0 / missing) never blocks.
+  assert.equal(quietReason(act({ lastInputAt: 0 })), null);
+  assert.equal(quietReason(act()), null);
+  // Lead busy still wins; no process / paused stay quiet (their own paths).
+  assert.equal(quietReason(act({ status: 'working', lastInputAt: NOW })), 'Claude отвечает');
+  assert.equal(quietReason(act({ hasProc: false, lastInputAt: NOW })), null);
+  assert.equal(refusalText('печатает').includes('сообщение'), true);
+});
+
+test('deferred restart does not fire between Enter and UserPromptSubmit', () => {
+  // The lead finished (done), nothing runs, the last transcript write is old; the user just pressed Enter.
+  const typed = act({ status: 'done', lastInputAt: NOW - 200 });
+  assert.equal(isQuiet(typed), false);
+  assert.equal(deferredAction({ pending: true, stale: true, hasProc: true, quiet: isQuiet(typed) }), 'keep');
+  // Once the window passed without UserPromptSubmit (nothing was sent), it fires.
+  const later = act({ status: 'done', lastInputAt: NOW - INPUT_GRACE_MS - 1 });
+  assert.equal(deferredAction({ pending: true, stale: true, hasProc: true, quiet: isQuiet(later) }), 'fire');
+});
+
+test('isUserInput: keys count, terminal replies do not', () => {
+  for (const k of ['a', 'hello', '\r', '\x1b[A', '\x1b', '\x7f', '\x1b[200~text\x1b[201~', '\x03']) assert.equal(isUserInput(k), true, JSON.stringify(k));
+  for (const r of ['', '\x1b[I', '\x1b[O', '\x1b[I\x1b[O', '\x1b[12;40R', '\x1b[?1;2c', '\x1b[>0;276;0c', '\x1b[?2004;1$y',
+    '\x1b]11;rgb:0000/0000/0000\x07', '\x1b]10;rgb:ffff/ffff/ffff\x1b\\', '\x1bP1$r0m\x1b\\']) assert.equal(isUserInput(r), false, JSON.stringify(r));
+  // A reply glued to a real key is input.
+  assert.equal(isUserInput('\x1b[Ia'), true);
+});
+
+test('restartPlan: a blocked restart never kills a running claude', () => {
+  assert.equal(restartPlan({ blocked: false, hasProc: true }), 'spawn');
+  assert.equal(restartPlan({ blocked: false, hasProc: false }), 'spawn');
+  assert.equal(restartPlan({ blocked: true, hasProc: true }), 'keep');
+  assert.equal(restartPlan({ blocked: true, hasProc: false }), 'refuse');
 });

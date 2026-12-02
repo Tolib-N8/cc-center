@@ -40,6 +40,9 @@ export interface PermissionInfo {
   alwaysLabel: string | null; // rules "always allow" adds; null = not offered
   agentType: string | null;   // set when a subagent asks (e.g. team-developer)
   at: number;
+  // The hook says the summary is the tool's whole relevant input, unmodified (no newline/tab,
+  // no ~ rewrite, not cut). False for an older hook. The tray offers Allow only when true.
+  exact: boolean;
 }
 
 export interface AppState {

@@ -235,12 +235,19 @@ function contextRows(text: string): { rows: string[]; truncated: boolean } {
   return { rows, truncated: rest.length > 0 };
 }
 
+// Tools whose one-line summary is their whole effective input (the command, the path, the query).
+// For Write/Edit/MCP/Agent… the summary hides the payload, so the tray never allows them.
+const ALLOW_TOOLS = new Set(['Bash', 'Read', 'Glob', 'Grep', 'WebSearch', 'WebFetch']);
+
 function permItem(p: TrayPerm): TrayItem {
   const { text: summary, redacted } = sanitize(p.summary);
   const raw = String(p.summary ?? '');
   const { rows, truncated } = contextRows(summary);
-  // Allow only when the user sees exactly what will run: nothing truncated, redacted or altered.
-  const allowOk = !truncated && !redacted && raw.length < MAX_TOOLTIP && summary === raw;
+  // Allow only when the user sees exactly what will run: the hook marked the summary as the tool's
+  // whole input, unmodified (exact; missing = older hook = no), the tool is one whose summary is
+  // all of it, and nothing was truncated, redacted or altered here.
+  const allowOk = p.exact === true && ALLOW_TOOLS.has(p.toolName)
+    && !truncated && !redacted && raw.length < MAX_TOOLTIP && summary === raw;
   const sub: TrayItem[] = rows.map((r) => ({ kind: 'item' as const, label: cleanLabel(r, MAX_CONTEXT), enabled: false }));
   if (sub.length) sub.push({ kind: 'separator' });
   sub.push(item('Отказать', { kind: 'perm', id: p.id, decision: 'deny' }));

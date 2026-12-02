@@ -19,7 +19,7 @@ import { TranscriptTail } from './transcriptTail';
 import { TeamTracker } from './team';
 import { addPermission, answerPermission, releaseTab, pendingForTab } from './permissions';
 import { buildArgs as claudeArgs, initialModel, isAllowedAgent, leadAgentStatus } from './claudeArgs';
-import { deferredAction, limitDecision, limitHit, oldAccountWarning, quietReason, refusalText, resumeDecision, switchPlan, takeResumePrompt, usable, FLAP_WINDOW_MS } from './quiet';
+import { deferredAction, isUserInput, limitDecision, limitHit, oldAccountWarning, quietReason, refusalText, restartPlan, resumeDecision, switchPlan, takeResumePrompt, usable, FLAP_WINDOW_MS } from './quiet';
 import type { AccountLike, Activity, LimitHit, UsageLike } from './quiet';
 import type { TeamState, TeamTimeline, AgentFeed, AccountsState, NewTabRequest, PermissionDecision, PermissionInfo, StaleTabs, TabInfo, TabStatus } from '../shared';
 
@@ -39,6 +39,7 @@ interface Tab {
   pause: { prompted: boolean } | null; // the current limit pause: its resume prompt goes out once
   transcript: string | null; // session file from the hooks; resume only once it exists
   backlog: string; // tail of everything shown, replayed when a window/renderer opens again
+  lastInputAt: number; // last keyboard input to the PTY: a restart must not eat a prompt being typed
   total: number;   // chars emitted so far; the renderer uses it to skip what the backlog has
 }
 
@@ -137,6 +138,7 @@ function activityOf(t: Tab, now = Date.now()): Activity {
     status: t.info.status, hasProc: !!t.proc, pendingPerms: pendingForTab(t.info.id).length,
     runningAgents: a.runningAgents, pendingBackground: a.pendingBackground,
     lastWriteAt: Math.max(a.lastWriteAt, t.tail?.stats.lastAt ?? 0), now, statusSince: t.info.statusSince,
+    lastInputAt: t.lastInputAt,
   };
 }
 
@@ -174,9 +176,10 @@ function buildArgs(t: Tab, opts: { resume?: string | null; prompt?: string | nul
 
 const spawnCwd = (t: Tab) => (fs.existsSync(t.info.cwd) ? t.info.cwd : process.env.HOME!);
 
-// A project-level .claude/agents/team-lead.md would replace the user's own agent (Claude Code
-// resolves the project one first), so agent tabs in such a folder never start.
-const PROJECT_LEAD_REASON = 'В проекте свой .claude/agents/team-lead.md — режим «Главный программист» для этой папки отключён';
+// A project-level agent named team-lead (.claude/agents/team-lead.md or any agent file there with
+// `name: team-lead`) would replace the user's own agent (Claude Code resolves the project one
+// first), so agent tabs in such a folder never start.
+const PROJECT_LEAD_REASON = 'В проекте свой агент team-lead (.claude/agents) — режим «Главный программист» для этой папки отключён';
 const NO_LEAD_REASON = 'Агент team-lead не найден — режим «Главный программист» недоступен';
 function leadBlock(cwd: string, needUserFile: boolean): { reason: string; file: string | null } | null {
   const st = leadAgentStatus(cwd, shellEnv(), os.homedir());
@@ -259,7 +262,7 @@ export function createTab(req: NewTabRequest): TabInfo {
       quiet: false, busyReason: 'Claude отвечает', runningAgents: 0, limitWarn: null,
     },
     appendSystemPrompt: preset.appendSystemPrompt, proc: null, accountUuid: null, restarting: false, transcript: null, restartWhenIdle: null, pause: null, tail: null, team: new TeamTracker(req.cwd),
-    out: '', flush: null, cols: 120, rows: 32, backlog: '', total: 0,
+    out: '', flush: null, cols: 120, rows: 32, backlog: '', total: 0, lastInputAt: 0,
   };
   tabs.set(id, t);
   touchProject(req.cwd);
@@ -284,6 +287,8 @@ export function write(id: string, data: string) {
     if (t.info.status === 'exited' && /\r/.test(data)) restart(id, null);
     return;
   }
+  // Typing keeps the tab from being restarted (deferred/proactive restarts) for INPUT_GRACE_MS.
+  if (isUserInput(data)) t.lastInputAt = Date.now();
   // Answering a permission prompt / question means claude is busy again.
   if (t.info.status === 'waiting') setStatus(t, 'working');
   t.proc.write(data);
@@ -296,10 +301,28 @@ export function resize(id: string, cols: number, rows: number) {
   try { t.proc?.resize(cols, rows); } catch {}
 }
 
-// Restart a tab's claude, resuming its session (with new flags / account).
-export function restart(id: string, prompt: string | null = null, banner?: string) {
+// Restart a tab's claude, resuming its session (with new flags / account). False when the folder
+// check refused it: a running claude is then left alone (never kill a healthy session for a refusal).
+export function restart(id: string, prompt: string | null = null, banner?: string): boolean {
   const t = tabs.get(id);
-  if (!t) return;
+  if (!t) return false;
+  // Every agent-tab spawn (restart, resume, option change, account switch) re-checks the folder,
+  // before anything is killed or released.
+  const blocked = t.info.agent ? leadBlock(spawnCwd(t), false) : null;
+  const plan = restartPlan({ blocked: !!blocked, hasProc: !!t.proc });
+  if (blocked && plan === 'keep') {
+    // No retries: the deferred restart and the limit resume are dropped, the old claude keeps running.
+    t.restartWhenIdle = null;
+    t.info.resumeAt = null;
+    t.pause = null;
+    events.notice('Перезапуск отменён', `${blocked.reason}. Claude продолжает работать как раньше.`);
+    // A paused / switching tab waited for this restart to continue: it will not, say so.
+    if (t.info.status === 'paused' || t.info.status === 'switching') {
+      setStatus(t, 'error', blocked.reason);
+      events.attention(t.info, 'error');
+    } else changed();
+    return false;
+  }
   releaseTab(id);
   t.info.resumeAt = null;
   t.restartWhenIdle = null;
@@ -308,18 +331,17 @@ export function restart(id: string, prompt: string | null = null, banner?: strin
   t.proc = null;
   old?.kill();
   t.restarting = false;
-  // Every agent-tab spawn (restart, resume, option change, account switch) re-checks the folder.
-  const blocked = t.info.agent ? leadBlock(spawnCwd(t), false) : null;
   if (blocked) {
     emit(t, `\r\n\x1b[1;31m${blocked.reason}. Claude не запущен.\x1b[0m\r\n`);
     if (blocked.file) emit(t, `\x1b[2m${blocked.file}\x1b[0m\r\n`);
     setStatus(t, 'error', blocked.reason);
     events.attention(t.info, 'error');
-    return;
+    return false;
   }
   emit(t, '\x1b[2J\x1b[H');
   if (banner) emit(t, `\x1b[1;36m── ${banner} ──\x1b[0m\r\n`);
   spawn(t, buildArgs(t, { resume: resumable(t) ? t.info.sessionId : null, prompt }));
+  return true;
 }
 
 // A brand-new session has an id (SessionStart) but no file until the first message;
@@ -344,6 +366,9 @@ export function setTabOption(id: string, key: 'model' | 'effort' | 'permissionMo
   refreshStats(t);
   updateQuiet(t);
   if (t.proc && t.info.busyReason) return { ok: false, reason: refusalText(t.info.busyReason) };
+  // The restart would be refused by the folder check: keep the running claude and the old value.
+  const blocked = t.proc && t.info.agent ? leadBlock(spawnCwd(t), false) : null;
+  if (blocked) return { ok: false, reason: blocked.reason };
   t.info[key] = value;
   if (t.proc) restart(id, null, `${OPTION_LABEL[key]}: ${value || 'по умолчанию'}`);
   changed();
@@ -514,6 +539,7 @@ function onPermission(msg: any, sock: net.Socket) {
   const info: PermissionInfo = {
     id: String(msg.requestId), tabId: t.info.id, tabTitle: t.info.title, toolName: msg.toolName ?? 'инструмент',
     summary: msg.summary ?? '', alwaysLabel: msg.alwaysLabel ?? null, agentType: msg.agentType ?? null, at: Date.now(),
+    exact: msg.exact === true, // an older hook does not send it: never exact
   };
   addPermission(info, sock);
   setStatus(t, 'waiting', `разрешение: ${label}`);

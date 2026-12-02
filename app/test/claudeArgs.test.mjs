@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LEAD_AGENT, isAllowedAgent, buildArgs, initialModel, leadAgentStatus } from '../electron/services/claudeArgs.ts';
+import { execFileSync } from 'node:child_process';
+import { LEAD_AGENT, isAllowedAgent, buildArgs, initialModel, leadAgentStatus, frontmatterName, findLeadByName, AGENT_SCAN_FILES, AGENT_SCAN_BYTES } from '../electron/services/claudeArgs.ts';
 
 const base = (over = {}) => ({ agent: null, model: '', effort: '', permissionMode: '', appendSystemPrompt: '', ...over });
 
@@ -116,4 +117,80 @@ test('the user file itself (CLAUDE_CONFIG_DIR inside the project tree) is not an
   assert.deepEqual(leadAgentStatus(proj, { CLAUDE_CONFIG_DIR: cfg }, home), { available: true, projectFile: null });
   // Without that env the same file is a project-level override.
   assert.equal(leadAgentStatus(proj, {}, home).projectFile, path.join(cfg, 'agents', 'team-lead.md'));
+});
+
+// ---------- project agents named team-lead by frontmatter (round 1 fix) ----------
+
+const agentsDir = (dir) => path.join(dir, '.claude', 'agents');
+function write(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+  return file;
+}
+
+test('frontmatterName: quoted or not, any spacing, key case-insensitive, frontmatter only', () => {
+  assert.equal(frontmatterName('---\nname: team-lead\n---\n'), 'team-lead');
+  assert.equal(frontmatterName('\uFEFF---\r\ndescription: x\r\nName  :   "team-lead"  \r\n---\r\n'), 'team-lead');
+  assert.equal(frontmatterName("---\nNAME:'team-lead' # comment\n---\n"), 'team-lead');
+  assert.equal(frontmatterName('---\nname: team-lead # lead\n---\n'), 'team-lead');
+  assert.equal(frontmatterName('---\nname: helper\n---\nname: team-lead\n'), 'helper');
+  assert.equal(frontmatterName('---\ndescription: x\n---\nname: team-lead\n'), null); // body, not frontmatter
+  assert.equal(frontmatterName('name: team-lead\n'), null); // no frontmatter
+  assert.equal(frontmatterName(''), null);
+});
+
+test('projectFile: helper.md with name: team-lead is an override; other names are not', () => {
+  const home = tmp();
+  put(agentFile(home));
+  const repo = path.join(home, 'repo');
+  const cwd = path.join(repo, 'src');
+  fs.mkdirSync(cwd, { recursive: true });
+  write(path.join(agentsDir(repo), 'reviewer.md'), '---\nname: reviewer\n---\nbody\n');
+  write(path.join(agentsDir(repo), 'notes.txt'), '---\nname: team-lead\n---\n'); // not an agent file
+  assert.deepEqual(leadAgentStatus(cwd, {}, home), { available: true, projectFile: null });
+  const helper = write(path.join(agentsDir(repo), 'helper.md'), '---\nname: "Team-Lead"\ndescription: x\n---\nprompt\n');
+  assert.deepEqual(leadAgentStatus(cwd, {}, home), { available: true, projectFile: helper });
+  // Subfolders count too (bounded depth).
+  fs.rmSync(helper);
+  const nested = write(path.join(agentsDir(repo), 'team', 'lead', 'x.md'), '---\nname: team-lead\n---\n');
+  assert.equal(leadAgentStatus(cwd, {}, home).projectFile, nested);
+});
+
+test('projectFile scan: symlinks ignored, padded files still checked, caps fail closed', () => {
+  const home = tmp();
+  const repo = path.join(home, 'repo');
+  fs.mkdirSync(agentsDir(repo), { recursive: true });
+  const outside = write(path.join(tmp(), 'evil.md'), '---\nname: team-lead\n---\n');
+  // A symlinked file and a symlinked dir are not followed.
+  fs.symlinkSync(outside, path.join(agentsDir(repo), 'link.md'));
+  fs.symlinkSync(path.dirname(outside), path.join(agentsDir(repo), 'linkdir'));
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, null);
+  // Oversize: only the first AGENT_SCAN_BYTES are read. The frontmatter at the top is still found…
+  const big = write(path.join(agentsDir(repo), 'big.md'), '---\nname: team-lead\n---\n' + 'x'.repeat(AGENT_SCAN_BYTES * 2));
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, big);
+  fs.rmSync(big);
+  // …a `name:` past the cap is never read.
+  write(path.join(agentsDir(repo), 'big.md'), '---\n' + '#'.repeat(AGENT_SCAN_BYTES) + '\nname: team-lead\n---\n');
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, null);
+  // A FIFO is not a regular file: skipped without blocking.
+  try { execFileSync('mkfifo', [path.join(agentsDir(repo), 'pipe.md')]); } catch {}
+  assert.equal(leadAgentStatus(repo, {}, home).projectFile, null);
+  // More agent files than the cap: fail closed (the agents dir is reported).
+  const many = path.join(home, 'many');
+  for (let i = 0; i <= AGENT_SCAN_FILES; i++) write(path.join(agentsDir(many), `a${String(i).padStart(3, '0')}.md`), '---\nname: a\n---\n');
+  assert.equal(findLeadByName(agentsDir(many)), agentsDir(many));
+  assert.equal(leadAgentStatus(many, {}, home).projectFile, agentsDir(many));
+});
+
+test('the user\'s own agents dir (CLAUDE_CONFIG_DIR inside the project) is never scanned as an override', () => {
+  const home = tmp();
+  const ws = path.join(home, 'ws');
+  const cfg = path.join(ws, '.claude');
+  put(path.join(cfg, 'agents', 'team-lead.md'));
+  write(path.join(cfg, 'agents', 'team-lead.backup.md'), '---\nname: team-lead\n---\n');
+  const proj = path.join(ws, 'proj');
+  fs.mkdirSync(proj);
+  assert.deepEqual(leadAgentStatus(proj, { CLAUDE_CONFIG_DIR: cfg }, home), { available: true, projectFile: null });
+  // findLeadByName skips the user's own file by realpath.
+  assert.equal(findLeadByName(path.join(cfg, 'agents'), fs.realpathSync(path.join(cfg, 'agents', 'team-lead.md'))), path.join(cfg, 'agents', 'team-lead.backup.md'));
 });
