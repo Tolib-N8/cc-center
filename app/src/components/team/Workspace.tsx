@@ -87,18 +87,24 @@ export function Workspace({ tabId, board }: { tabId: string; board: TeamBoard })
 
   // Design images: data URLs cached outside the polled state, one request at a time.
   const cache = useRef<Map<string, Cached>>(new Map());
-  const cacheKey = useRef(key);
   const gen = useRef(0);
   const busy = useRef(false);
+  const namesRef = useRef<string[]>([]);
   const [, bump] = useState(0);
-  if (cacheKey.current !== key) { cacheKey.current = key; cache.current = new Map(); gen.current++; busy.current = false; }
   const names = open ? board.designImages : [];
   const namesKey = names.join('\n');
 
+  // Run switch (or unmount): drop the cache, invalidate in-flight loops.
   useEffect(() => {
+    return () => { cache.current = new Map(); gen.current++; busy.current = false; };
+  }, [tabId, slug]);
+
+  useEffect(() => {
+    // The loop reads the latest wanted names, so images that appear mid-load are fetched afterwards.
+    namesRef.current = names;
     if (busy.current) return;
     const g = gen.current;
-    const todo = () => names.find((n) => !cache.current.has(`${slug}/${n}`));
+    const todo = () => namesRef.current.find((n) => !cache.current.has(`${slug}/${n}`));
     if (todo() === undefined) return;
     busy.current = true;
     (async () => {
