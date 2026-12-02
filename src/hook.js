@@ -29,14 +29,49 @@ export const STATUS_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'Notif
 export const PERMISSION_HOOK_TIMEOUT = 900;
 const PERMISSION_WAIT_MS = () => Math.max(5, Number(process.env.CCS_PERMISSION_WAIT) || 840) * 1000;
 
+const SUMMARY_MAX = 400;
+const pickField = (i) => i.command ?? i.file_path ?? i.notebook_path ?? i.url ?? i.query ?? i.pattern ?? i.description ?? i.prompt;
+
 // One line describing what the tool wants to do, for the app's card.
 export function toolSummary(name = '', input = {}) {
+  return permissionSummary(name, input).summary;
+}
+
+// Tools whose summary can be exact: the field shown, and every other input key allowed next to it
+// (with the type it must have). Those keys only describe or narrow what the shown field does. Any
+// other key (Bash `dangerouslyDisableSandbox`, `run_in_background`; Grep/Glob `path`…) or any
+// other tool → not exact, so the tray never allows something whose effect is partly hidden.
+const EXACT_TOOLS = new Map([
+  ['Bash', { main: 'command', extra: new Map([['description', 'string'], ['timeout', 'number']]) }],
+  ['Read', { main: 'file_path', extra: new Map([['offset', 'number'], ['limit', 'number']]) }],
+  ['WebSearch', { main: 'query', extra: new Map() }],
+]);
+
+function exactShape(name, i) {
+  const spec = EXACT_TOOLS.get(name);
+  if (!spec || Array.isArray(i) || typeof i[spec.main] !== 'string') return false;
+  for (const k of Object.keys(i)) {
+    if (k === spec.main) continue;
+    const type = spec.extra.get(k);
+    if (!type || typeof i[k] !== type || (type === 'number' && !Number.isFinite(i[k]))) return false;
+  }
+  return true;
+}
+
+// The summary plus `exact`: true only when the tool and all its input keys are whitelisted
+// (EXACT_TOOLS) and the summary is the tool's main field itself, unmodified — a string with no
+// CR/LF/tab, no $HOME → ~ rewrite, no whitespace collapsed or trimmed, under 400 chars.
+// The tray offers "allow" only for exact summaries (what the user reads is what runs).
+export function permissionSummary(name = '', input = {}) {
   const i = input && typeof input === 'object' ? input : {};
-  const pick = i.command ?? i.file_path ?? i.notebook_path ?? i.url ?? i.query ?? i.pattern ?? i.description ?? i.prompt;
+  const pick = pickField(i);
   const home = process.env.HOME;
   let text = typeof pick === 'string' ? pick : JSON.stringify(i);
   if (home) text = text.split(home + '/').join('~/'); // shorter, and no user name on screen
-  return text.replace(/\s+/g, ' ').trim().slice(0, 400);
+  const summary = text.replace(/\s+/g, ' ').trim().slice(0, SUMMARY_MAX);
+  const exact = exactShape(name, i) && pick === i[EXACT_TOOLS.get(name).main]
+    && !/[\r\n\t]/.test(pick) && pick.length < SUMMARY_MAX && summary === pick;
+  return { summary, exact };
 }
 
 // Labels for the rules "always allow" would add, e.g. `Bash(npm install:*)`.
@@ -134,7 +169,7 @@ export async function runHook() {
   if (sock && tab && event === 'PermissionRequest') {
     const decision = await askApp(sock, {
       type: 'permission', requestId: randomUUID(), tabId: tab, event, sessionId: ev.session_id, cwd: ev.cwd,
-      toolName: ev.tool_name ?? null, summary: toolSummary(ev.tool_name, ev.tool_input),
+      toolName: ev.tool_name ?? null, ...permissionSummary(ev.tool_name, ev.tool_input),
       alwaysLabel: suggestionLabel(ev.permission_suggestions), agentType: ev.agent_type ?? null, at: Date.now(),
     }, PERMISSION_WAIT_MS());
     const out = permissionOutput(decision, ev.permission_suggestions);

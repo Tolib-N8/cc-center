@@ -11,8 +11,8 @@ const api = {
   tabs: {
     list: invoke('tabs:list'), create: invoke('tabs:create'), close: invoke('tabs:close'), restart: invoke('tabs:restart'),
     setOption: invoke('tabs:setOption'), paste: invoke('tabs:paste'), stale: invoke('tabs:stale'),
-    restartStale: invoke('tabs:restartStale'), saved: invoke('tabs:saved'), backlog: invoke('tabs:backlog'),
-    onUpdate: on('tabs:update'), onAttention: on('tabs:attention'), onFocus: on('tabs:focus'),
+    restartStale: invoke('tabs:restartStale'), keepStale: invoke('tabs:keepStale'), saved: invoke('tabs:saved'), backlog: invoke('tabs:backlog'),
+    onUpdate: on('tabs:update'), onAttention: on('tabs:attention'), onFocus: on('tabs:focus'), onStaleOffer: on('tabs:staleOffer'),
   },
   pty: {
     write: (id: string, data: string) => ipcRenderer.send('pty:write', id, data),
@@ -25,11 +25,15 @@ const api = {
     history: invoke('accounts:history'), installHooks: invoke('hooks:install'), onUpdate: on('accounts:update'),
   },
   sessions: { list: invoke('sessions:list'), search: invoke('sessions:search'), transcript: invoke('sessions:transcript') },
-  team: { get: invoke('team:get'), timeline: invoke('team:timeline'), feed: invoke('team:feed') },
+  team: {
+    get: invoke('team:get'), timeline: invoke('team:timeline'), feed: invoke('team:feed'),
+    image: invoke('team:image'), openImage: invoke('team:openImage'), leadAvailable: invoke('team:leadAvailable'),
+  },
   perm: { list: invoke('perm:list'), answer: invoke('perm:answer'), onUpdate: on('perm:update') },
   queue: { list: invoke('queue:list'), add: invoke('queue:add'), remove: invoke('queue:remove'), runNow: invoke('queue:runNow'), onUpdate: on('queue:update') },
   onNotice: on('app:notice'),
   onQuickTask: on('app:quickTask'),
+  onNavigate: on('app:navigate'),
   hotkeyStatus: invoke('hotkey:status'),
   stats: { get: invoke('stats:get') },
   store: { get: invoke('store:get'), update: invoke('store:update') },

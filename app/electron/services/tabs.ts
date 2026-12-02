@@ -1,13 +1,15 @@
 // Tabs: each one is a real `claude` process in a PTY.
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import * as pty from 'node-pty';
 import { APP_SOCKET } from '../../../src/hook.js';
 import { ensureDir, CCS_DIR, writeJsonAtomic } from '../../../src/paths.js';
-import { RESUME_PROMPT, pickNext } from '../../../src/autoswitch.js';
+import { RESUME_PROMPT } from '../../../src/autoswitch.js';
+import { usageAll } from '../../../src/usage.js';
 import { snapshotActive } from '../../../src/switch.js';
 import { fmtReset } from '../../../src/usage.js';
 import { shellEnv, findClaude } from './env';
@@ -16,7 +18,10 @@ import * as accounts from './accounts';
 import { TranscriptTail } from './transcriptTail';
 import { TeamTracker } from './team';
 import { addPermission, answerPermission, releaseTab, pendingForTab } from './permissions';
-import type { TeamState, TeamTimeline, AgentFeed, AccountsState, NewTabRequest, PermissionDecision, PermissionInfo, TabInfo, TabStatus } from '../shared';
+import { buildArgs as claudeArgs, initialModel, isAllowedAgent, leadAgentStatus } from './claudeArgs';
+import { deferredAction, isUserInput, limitDecision, limitHit, oldAccountWarning, quietReason, refusalText, restartPlan, resumeDecision, switchPlan, takeResumePrompt, usable, FLAP_WINDOW_MS } from './quiet';
+import type { AccountLike, Activity, LimitHit, UsageLike } from './quiet';
+import type { TeamState, TeamTimeline, AgentFeed, AccountsState, NewTabRequest, PermissionDecision, PermissionInfo, StaleTabs, TabInfo, TabStatus } from '../shared';
 
 interface Tab {
   info: TabInfo;
@@ -30,9 +35,11 @@ interface Tab {
   rows: number;
   tail: TranscriptTail | null;    // token/turn counter over the session transcript
   team: TeamTracker;              // subagents of the session (+ /team board)
-  restartWhenIdle: string | null; // banner; restart on the next Stop (account switched while busy)
+  restartWhenIdle: string | null; // banner; restart once the tab is quiet (account switched while it worked)
+  pause: { prompted: boolean } | null; // the current limit pause: its resume prompt goes out once
   transcript: string | null; // session file from the hooks; resume only once it exists
   backlog: string; // tail of everything shown, replayed when a window/renderer opens again
+  lastInputAt: number; // last keyboard input to the PTY: a restart must not eat a prompt being typed
   total: number;   // chars emitted so far; the renderer uses it to skip what the backlog has
 }
 
@@ -44,6 +51,7 @@ export interface TabEvents {
   attention(tab: TabInfo, kind: 'waiting' | 'done' | 'error' | 'switched'): void;
   permission(p: PermissionInfo): void;
   notice(title: string, body: string): void;
+  staleOffer(s: StaleTabs): void; // after a switch: tabs still on the previous account
 }
 
 const tabs = new Map<string, Tab>();
@@ -58,7 +66,7 @@ function changed() {
   try {
     writeJsonAtomic(OPEN_TABS, [...tabs.values()].filter(resumable).map(({ info: t }) => ({
       cwd: t.cwd, sessionId: t.sessionId, presetId: t.presetId, title: t.title,
-      model: t.model, effort: t.effort, permissionMode: t.permissionMode,
+      model: t.model, effort: t.effort, permissionMode: t.permissionMode, agent: t.agent,
     })));
   } catch {}
 }
@@ -109,19 +117,75 @@ function setStatus(t: Tab, status: TabStatus, text = '') {
   t.info.status = status;
   t.info.statusText = text;
   teamStatusText(t);
+  updateQuiet(t);
   changed();
 }
 
+// ── Quiet: may the tab be restarted without interrupting anything? ─────────────
+
+// The active login is read from the keychain: at most every 15 s on the poll, fresh on a switch.
+let uuidCache = { at: 0, value: null as string | null };
+function activeUuid(maxAge = 15_000): string | null {
+  if (Date.now() - uuidCache.at > maxAge) uuidCache = { at: Date.now(), value: accounts.activeUuid() };
+  return uuidCache.value;
+}
+let lastAccounts: AccountsState | null = null; // latest usage, for the old-account warning
+
+// Call after refreshStats (the tracker and the tail are read there).
+function activityOf(t: Tab, now = Date.now()): Activity {
+  const a = t.team.activity(now);
+  return {
+    status: t.info.status, hasProc: !!t.proc, pendingPerms: pendingForTab(t.info.id).length,
+    runningAgents: a.runningAgents, pendingBackground: a.pendingBackground,
+    lastWriteAt: Math.max(a.lastWriteAt, t.tail?.stats.lastAt ?? 0), now, statusSince: t.info.statusSince,
+    lastInputAt: t.lastInputAt,
+  };
+}
+
+// Recompute TabInfo.quiet/busyReason/runningAgents/limitWarn. True when something changed.
+function updateQuiet(t: Tab, uuid = activeUuid()): boolean {
+  const a = activityOf(t);
+  const reason = quietReason(a);
+  const quiet = reason === null;
+  const account = lastAccounts?.accounts.find((x) => x.uuid === t.accountUuid) ?? null;
+  const warn = oldAccountWarning({ stale: t.accountUuid !== uuid, quiet, hasProc: !!t.proc }, account, getState().settings.switchAt);
+  const i = t.info;
+  if (i.quiet === quiet && i.busyReason === reason && i.runningAgents === a.runningAgents && i.limitWarn === warn) return false;
+  i.quiet = quiet; i.busyReason = reason; i.runningAgents = a.runningAgents; i.limitWarn = warn;
+  return true;
+}
+
+// A restart deferred by an account switch fires once the tab is quiet (never on the lead's Stop
+// alone) and is dropped when the tab is back on the active account. True when it fired or dropped.
+function checkDeferred(t: Tab, uuid = activeUuid()): boolean {
+  if (!t.restartWhenIdle) return false;
+  const act = deferredAction({ pending: true, stale: t.accountUuid !== uuid, quiet: t.info.quiet, hasProc: !!t.proc, paused: t.info.status === 'paused' });
+  if (act === 'keep') return false;
+  const banner = t.restartWhenIdle;
+  t.restartWhenIdle = null;
+  if (act === 'fire') restart(t.info.id, null, banner);
+  return true;
+}
+
 function buildArgs(t: Tab, opts: { resume?: string | null; prompt?: string | null; worktree?: string | null }) {
-  const a: string[] = [];
-  if (t.info.model) a.push('--model', t.info.model);
-  if (t.info.effort) a.push('--effort', t.info.effort);
-  if (t.info.permissionMode) a.push('--permission-mode', t.info.permissionMode);
-  if (t.appendSystemPrompt) a.push('--append-system-prompt', t.appendSystemPrompt);
-  if (opts.worktree != null) { a.push('--worktree'); if (opts.worktree) a.push(opts.worktree); }
-  if (opts.resume) a.push('--resume', opts.resume);
-  if (opts.prompt) a.push(opts.prompt);
-  return a;
+  return claudeArgs({
+    agent: t.info.agent, model: t.info.model, effort: t.info.effort, permissionMode: t.info.permissionMode,
+    appendSystemPrompt: t.appendSystemPrompt, ...opts,
+  });
+}
+
+const spawnCwd = (t: Tab) => (fs.existsSync(t.info.cwd) ? t.info.cwd : process.env.HOME!);
+
+// A project-level agent named team-lead (.claude/agents/team-lead.md or any agent file there with
+// `name: team-lead`) would replace the user's own agent (Claude Code resolves the project one
+// first), so agent tabs in such a folder never start.
+const PROJECT_LEAD_REASON = 'В проекте свой агент team-lead (.claude/agents) — режим «Главный программист» для этой папки отключён';
+const NO_LEAD_REASON = 'Агент team-lead не найден — режим «Главный программист» недоступен';
+function leadBlock(cwd: string, needUserFile: boolean): { reason: string; file: string | null } | null {
+  const st = leadAgentStatus(cwd, shellEnv(), os.homedir());
+  if (st.projectFile) return { reason: PROJECT_LEAD_REASON, file: st.projectFile };
+  if (needUserFile && !st.available) return { reason: NO_LEAD_REASON, file: null };
+  return null;
 }
 
 // node-pty's install script normally chmods spawn-helper; we skip install scripts,
@@ -145,7 +209,7 @@ function ensureSpawnHelper() {
 
 function spawn(t: Tab, args: string[]) {
   ensureSpawnHelper();
-  const cwd = fs.existsSync(t.info.cwd) ? t.info.cwd : process.env.HOME!;
+  const cwd = spawnCwd(t);
   t.accountUuid = accounts.activeUuid();
   t.info.accountName = accounts.activeName();
   const proc = pty.spawn(findClaude(), args, {
@@ -179,17 +243,26 @@ function spawn(t: Tab, args: string[]) {
 }
 
 export function createTab(req: NewTabRequest): TabInfo {
+  if (!req || typeof req.cwd !== 'string' || !req.cwd) throw new Error('Не указана папка');
   const preset = presetById(req.presetId);
+  // Whitelisted here, in main: the renderer (new-tab dialog, restored tabs) is not trusted with it.
+  const agent = isAllowedAgent(req.agent) ? req.agent : null;
+  if (agent) {
+    const block = leadBlock(fs.existsSync(req.cwd) ? req.cwd : process.env.HOME!, true);
+    if (block) throw new Error(block.reason);
+  }
   const id = randomUUID().slice(0, 8);
+  const folder = path.basename(req.cwd) || req.cwd;
   const t: Tab = {
     info: {
-      id, title: req.title || path.basename(req.cwd) || req.cwd, cwd: req.cwd, presetId: preset.id,
-      model: preset.model, effort: preset.effort, permissionMode: preset.permissionMode,
+      id, title: req.title || (agent ? `${folder} · главный программист` : folder), cwd: req.cwd, presetId: preset.id,
+      model: initialModel(agent, preset.model), effort: preset.effort, permissionMode: preset.permissionMode,
       worktree: req.worktree ?? null, sessionId: req.resumeSessionId ?? null,
-      status: 'starting', statusText: '', accountName: null, createdAt: Date.now(), resumeAt: null, statusSince: Date.now(), usage: null, lastText: '', team: null,
+      status: 'starting', statusText: '', accountName: null, createdAt: Date.now(), resumeAt: null, statusSince: Date.now(), usage: null, lastText: '', team: null, agent,
+      quiet: false, busyReason: 'Claude отвечает', runningAgents: 0, limitWarn: null,
     },
-    appendSystemPrompt: preset.appendSystemPrompt, proc: null, accountUuid: null, restarting: false, transcript: null, restartWhenIdle: null, tail: null, team: new TeamTracker(req.cwd),
-    out: '', flush: null, cols: 120, rows: 32, backlog: '', total: 0,
+    appendSystemPrompt: preset.appendSystemPrompt, proc: null, accountUuid: null, restarting: false, transcript: null, restartWhenIdle: null, pause: null, tail: null, team: new TeamTracker(req.cwd),
+    out: '', flush: null, cols: 120, rows: 32, backlog: '', total: 0, lastInputAt: 0,
   };
   tabs.set(id, t);
   touchProject(req.cwd);
@@ -214,6 +287,8 @@ export function write(id: string, data: string) {
     if (t.info.status === 'exited' && /\r/.test(data)) restart(id, null);
     return;
   }
+  // Typing keeps the tab from being restarted (deferred/proactive restarts) for INPUT_GRACE_MS.
+  if (isUserInput(data)) t.lastInputAt = Date.now();
   // Answering a permission prompt / question means claude is busy again.
   if (t.info.status === 'waiting') setStatus(t, 'working');
   t.proc.write(data);
@@ -226,10 +301,28 @@ export function resize(id: string, cols: number, rows: number) {
   try { t.proc?.resize(cols, rows); } catch {}
 }
 
-// Restart a tab's claude, resuming its session (with new flags / account).
-export function restart(id: string, prompt: string | null = null, banner?: string) {
+// Restart a tab's claude, resuming its session (with new flags / account). False when the folder
+// check refused it: a running claude is then left alone (never kill a healthy session for a refusal).
+export function restart(id: string, prompt: string | null = null, banner?: string): boolean {
   const t = tabs.get(id);
-  if (!t) return;
+  if (!t) return false;
+  // Every agent-tab spawn (restart, resume, option change, account switch) re-checks the folder,
+  // before anything is killed or released.
+  const blocked = t.info.agent ? leadBlock(spawnCwd(t), false) : null;
+  const plan = restartPlan({ blocked: !!blocked, hasProc: !!t.proc });
+  if (blocked && plan === 'keep') {
+    // No retries: the deferred restart and the limit resume are dropped, the old claude keeps running.
+    t.restartWhenIdle = null;
+    t.info.resumeAt = null;
+    t.pause = null;
+    events.notice('Перезапуск отменён', `${blocked.reason}. Claude продолжает работать как раньше.`);
+    // A paused / switching tab waited for this restart to continue: it will not, say so.
+    if (t.info.status === 'paused' || t.info.status === 'switching') {
+      setStatus(t, 'error', blocked.reason);
+      events.attention(t.info, 'error');
+    } else changed();
+    return false;
+  }
   releaseTab(id);
   t.info.resumeAt = null;
   t.restartWhenIdle = null;
@@ -238,9 +331,17 @@ export function restart(id: string, prompt: string | null = null, banner?: strin
   t.proc = null;
   old?.kill();
   t.restarting = false;
+  if (blocked) {
+    emit(t, `\r\n\x1b[1;31m${blocked.reason}. Claude не запущен.\x1b[0m\r\n`);
+    if (blocked.file) emit(t, `\x1b[2m${blocked.file}\x1b[0m\r\n`);
+    setStatus(t, 'error', blocked.reason);
+    events.attention(t.info, 'error');
+    return false;
+  }
   emit(t, '\x1b[2J\x1b[H');
   if (banner) emit(t, `\x1b[1;36m── ${banner} ──\x1b[0m\r\n`);
   spawn(t, buildArgs(t, { resume: resumable(t) ? t.info.sessionId : null, prompt }));
+  return true;
 }
 
 // A brand-new session has an id (SessionStart) but no file until the first message;
@@ -251,6 +352,7 @@ function resumable(t: Tab) {
   return true; // restored/resumed tabs: the id came from an existing session
 }
 
+// The lead is mid-turn. Only for TeamTracker.refresh's stale-agent rule; restarts use quiet (updateQuiet).
 const busy = (t: Tab) => t.info.status === 'working' || t.info.status === 'waiting';
 
 // Tab settings are applied by restarting claude with new CLI flags (resuming the same
@@ -260,7 +362,13 @@ const OPTION_LABEL = { model: 'модель', effort: 'effort', permissionMode: 
 export function setTabOption(id: string, key: 'model' | 'effort' | 'permissionMode', value: string) {
   const t = tabs.get(id);
   if (!t) return { ok: false, reason: 'нет вкладки' };
-  if (busy(t)) return { ok: false, reason: 'Claude сейчас работает. Дождись конца ответа.' };
+  // The change restarts claude: refuse while anything runs (subagents too, not only the lead).
+  refreshStats(t);
+  updateQuiet(t);
+  if (t.proc && t.info.busyReason) return { ok: false, reason: refusalText(t.info.busyReason) };
+  // The restart would be refused by the folder check: keep the running claude and the old value.
+  const blocked = t.proc && t.info.agent ? leadBlock(spawnCwd(t), false) : null;
+  if (blocked) return { ok: false, reason: blocked.reason };
   t.info[key] = value;
   if (t.proc) restart(id, null, `${OPTION_LABEL[key]}: ${value || 'по умолчанию'}`);
   changed();
@@ -272,19 +380,69 @@ export function pasteSnippet(id: string, text: string) {
   t?.proc?.write(`\x1b[200~${text}\x1b[201~`);
 }
 
-// After a manual account switch: tabs that started on another account and are idle.
-export function staleTabs(): string[] {
-  const uuid = accounts.activeUuid();
-  return [...tabs.values()].filter((t) => t.proc && t.accountUuid !== uuid && t.info.sessionId && !busy(t)).map((t) => t.info.id);
+// Tabs whose claude runs on another account than the active one (with a process and a session),
+// split by whether a restart would interrupt anything. Paused tabs follow resumePaused.
+export function staleTabs(): StaleTabs {
+  const uuid = activeUuid(0);
+  const out: StaleTabs = { quiet: [], busy: [] };
+  for (const t of tabs.values()) {
+    if (!t.proc || !t.info.sessionId || t.accountUuid === uuid || t.info.status === 'paused') continue;
+    refreshStats(t);
+    updateQuiet(t, uuid);
+    (t.info.quiet ? out.quiet : out.busy).push(t.info.id);
+  }
+  return out;
 }
 
-export function restartStale() {
-  const name = accounts.activeName();
-  for (const id of staleTabs()) restart(id, null, `аккаунт: ${name}`);
+// Banner "Перезапустить": quiet tabs now; working ones once quiet (deferBusy) or left alone.
+export function restartStale(deferBusy: unknown) {
+  const banner = `аккаунт: ${accounts.activeName()}`;
+  const s = staleTabs();
+  for (const id of s.quiet) restart(id, null, banner);
+  for (const id of s.busy) { const t = tabs.get(id); if (t) t.restartWhenIdle = deferBusy === true ? banner : null; }
+  changed();
+}
+
+// Banner "Оставить на прежнем аккаунте": restart nothing, cancel the restarts a switch deferred.
+export function keepStale() {
+  const s = staleTabs();
+  for (const id of [...s.quiet, ...s.busy]) { const t = tabs.get(id); if (t) t.restartWhenIdle = null; }
+}
+
+// After any account switch (in-app, tray, limit): nothing restarts here. Working tabs left on the
+// previous account restart on the new one once quiet (the default; the banner can cancel it);
+// quiet ones are offered in the banner.
+export function afterSwitch(): StaleTabs {
+  uuidCache.at = 0;
+  const s = staleTabs();
+  const banner = `аккаунт: ${accounts.activeName()}`;
+  for (const id of s.busy) { const t = tabs.get(id); if (t) t.restartWhenIdle = banner; }
+  if (events && (s.quiet.length || s.busy.length)) events.staleOffer(s);
+  return s;
 }
 
 const switching = new Set<string>();
 
+// Accounts left (or stopped on) because of a rate limit: the anti-flapping guard of quiet.ts.
+let limitHits: LimitHit[] = [];
+function recordHit(h: LimitHit) {
+  limitHits = [...limitHits.filter((x) => h.at - x.at < FLAP_WINDOW_MS), h];
+}
+
+const usageWin = (w: any): UsageLike | null =>
+  w && typeof w.pct === 'number' ? { pct: w.pct, locked: !!w.locked, resetsAt: w.resetsAt ? new Date(w.resetsAt).getTime() : null } : null;
+
+function pauseTab(t: Tab, at: number) {
+  t.info.resumeAt = at;
+  t.pause = { prompted: false };
+  const hhmm = new Date(at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  setStatus(t, 'paused', `все аккаунты на лимите, продолжу в ${hhmm}`);
+  events.attention(t.info, 'error');
+}
+
+// The tab hit the rate limit. Only this tab restarts (resume prompt); a global switch leaves the
+// other tabs running on their login (afterSwitch). Never switches to a blocked account or one left
+// for a limit in the last 30 min (before its reset): with nothing usable the tab pauses.
 async function onRateLimit(t: Tab) {
   if (!getState().settings.autoSwitch) {
     setStatus(t, 'error', 'лимит аккаунта');
@@ -296,26 +454,25 @@ async function onRateLimit(t: Tab) {
   try {
     setStatus(t, 'switching', 'лимит, переключаю аккаунт…');
     try { snapshotActive(); } catch {}
-    // Another tab may already have switched the global account: just follow it.
-    if (t.accountUuid && accounts.activeUuid() !== t.accountUuid) {
-      restart(t.info.id, RESUME_PROMPT, `лимит → продолжаю на «${accounts.activeName()}»`);
+    let all: any[] = [];
+    try { all = await usageAll(); } catch {}
+    const list: AccountLike[] = all.map((r) => ({ name: r.profile.name, error: r.usage?.error ?? null, five: usageWin(r.usage?.five), week: usageWin(r.usage?.week) }));
+    const now = Date.now();
+    const tabAccount = all.find((r) => t.accountUuid && r.profile.accountUuid === t.accountUuid)?.profile.name ?? t.info.accountName;
+    if (tabAccount) recordHit(limitHit(tabAccount, list.find((a) => a.name === tabAccount) ?? null, now));
+    // Read after the await: another tab may have switched meanwhile.
+    const activeName = accounts.activeName();
+    const d = limitDecision({ accounts: list, hits: limitHits, now, tabAccount, activeName });
+    if (d.kind === 'pause') { pauseTab(t, d.resumeAt); return; }
+    if (d.kind === 'follow') {
+      restart(t.info.id, RESUME_PROMPT, `лимит → продолжаю на «${d.name}»`);
       events.attention(t.info, 'switched');
       return;
     }
-    const from = accounts.activeName();
-    const next = await pickNext(from);
-    if (!next.name) {
-      // Everything is at the limit: wait for the earliest reset and continue by itself.
-      const at = next.earliest ? new Date(next.earliest).getTime() + 60_000 : Date.now() + 30 * 60_000;
-      t.info.resumeAt = at;
-      const hhmm = new Date(at).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
-      setStatus(t, 'paused', `все аккаунты на лимите, продолжу в ${hhmm}`);
-      events.attention(t.info, 'error');
-      return;
-    }
-    accounts.switchTo(next.name);
-    restart(t.info.id, RESUME_PROMPT, `лимит на «${from}» → переключился на «${next.name}»`);
+    try { accounts.switchTo(d.name); } catch { pauseTab(t, now + FLAP_WINDOW_MS); return; }
+    restart(t.info.id, RESUME_PROMPT, `лимит на «${tabAccount ?? activeName}» → переключился на «${d.name}»`);
     events.attention(t.info, 'switched');
+    afterSwitch();
   } finally {
     switching.delete(t.info.id);
   }
@@ -344,8 +501,11 @@ function onHook(msg: any) {
       if (t.info.status !== 'done') { setStatus(t, 'waiting', msg.message ?? 'ждёт тебя'); events.attention(t.info, 'waiting'); }
       break;
     case 'Stop':
-      if (t.restartWhenIdle) { const b = t.restartWhenIdle; t.restartWhenIdle = null; setTimeout(() => restart(t.info.id, null, b), 300); break; }
-      setStatus(t, 'done'); events.attention(t.info, 'done'); break;
+      // A deferred restart waits for quiet: subagents may still run after the lead's Stop, and the
+      // 20 s grace covers the final transcript writes. The 4 s poll fires it later.
+      setStatus(t, 'done'); events.attention(t.info, 'done');
+      checkDeferred(t);
+      break;
     case 'StopFailure':
       if (msg.error === 'rate_limit') onRateLimit(t);
       else { setStatus(t, 'error', String(msg.message ?? msg.error ?? 'ошибка API')); events.attention(t.info, 'error'); }
@@ -357,6 +517,8 @@ function onHook(msg: any) {
       t.team.refresh(busy(t));
       t.info.team = t.team.summary();
       teamStatusText(t);
+      updateQuiet(t);
+      checkDeferred(t);
       changed();
       break;
     default: changed();
@@ -377,6 +539,7 @@ function onPermission(msg: any, sock: net.Socket) {
   const info: PermissionInfo = {
     id: String(msg.requestId), tabId: t.info.id, tabTitle: t.info.title, toolName: msg.toolName ?? 'инструмент',
     summary: msg.summary ?? '', alwaysLabel: msg.alwaysLabel ?? null, agentType: msg.agentType ?? null, at: Date.now(),
+    exact: msg.exact === true, // an older hook does not send it: never exact
   };
   addPermission(info, sock);
   setStatus(t, 'waiting', `разрешение: ${label}`);
@@ -421,65 +584,79 @@ export function shutdown() {
 
 // ── Limits: proactive switching and resuming paused tabs ───────────────────────
 
-const isBlocked = (a: AccountsState['accounts'][number]) =>
-  !!a.five && (a.five.pct >= 100 || a.five.locked || (a.week?.pct ?? 0) >= 100 || !!a.week?.locked);
-
 let lastProactive = 0;
 
 // Active account crossed the threshold and another one has room: switch now instead
-// of waiting for a rate-limit error. Idle tabs restart right away, busy ones on Stop.
+// of waiting for a rate-limit error. Quiet tabs restart right away, working ones once quiet.
 function proactiveSwitch(st: AccountsState) {
   const th = getState().settings.switchAt;
   if (!th || Date.now() - lastProactive < 10 * 60_000) return;
   const act = st.accounts.find((a) => a.active);
   if (!act?.five || (act.five.pct < th && (act.week?.pct ?? 0) < th)) return;
+  const now = Date.now();
   const cand = st.accounts
-    .filter((a) => !a.active && !a.error && a.five && !isBlocked(a) && a.five.pct < th - 10 && (a.week?.pct ?? 0) < th)
+    .filter((a) => !a.active && !a.error && a.five && usable(a, limitHits, now) && a.five.pct < th - 10 && (a.week?.pct ?? 0) < th)
     .sort((a, b) => a.five!.pct - b.five!.pct)[0];
   if (!cand) return;
-  lastProactive = Date.now();
+  lastProactive = now;
   try { snapshotActive(); } catch {}
   accounts.switchTo(cand.name);
   const banner = `«${act.name}» на ${act.five.pct}% → продолжаю на «${cand.name}»`;
-  const uuid = accounts.activeUuid();
-  for (const t of tabs.values()) {
-    if (!t.proc || t.accountUuid === uuid || t.info.status === 'paused') continue;
-    if (busy(t)) t.restartWhenIdle = banner;
-    else restart(t.info.id, null, banner);
-  }
+  const uuid = activeUuid(0);
+  const live = [...tabs.values()].filter((t) => t.proc && t.info.status !== 'paused');
+  for (const t of live) { refreshStats(t); updateQuiet(t, uuid); }
+  const plan = switchPlan(live.map((t) => ({ id: t.info.id, stale: t.accountUuid !== uuid, quiet: t.info.quiet })));
+  for (const id of plan.deferred) { const t = tabs.get(id); if (t) t.restartWhenIdle = banner; }
+  for (const id of plan.restartNow) restart(id, null, banner);
   events.notice(`Аккаунт переключён заранее на «${cand.name}»`, `«${act.name}» израсходован на ${act.five.pct}%. Вкладки продолжат на «${cand.name}».`);
+  const left = staleTabs();
+  if (left.quiet.length || left.busy.length) events.staleOffer(left);
 }
 
+// Paused tabs whose resume time came: continue on the active account if it is usable, else switch
+// to a usable one (anti-flapping guard), else look again in 5 min. Like the queue's tick (queue.ts),
+// this only switches the global account and restarts only the paused tab itself: tabs that work
+// on the previous login keep running (they show up as stale, see afterSwitch / the banner).
 function resumePaused(st: AccountsState) {
   const now = Date.now();
+  let activeName = st.activeName;
   for (const t of tabs.values()) {
     if (t.info.status !== 'paused' || !t.info.resumeAt || now < t.info.resumeAt) continue;
-    const act = st.accounts.find((a) => a.active);
-    if (act && !isBlocked(act)) { restart(t.info.id, RESUME_PROMPT, `лимит сброшен, продолжаю на «${act.name}»`); continue; }
-    const free = st.accounts.find((a) => !a.active && !a.error && !isBlocked(a));
-    if (free) {
-      accounts.switchTo(free.name);
-      restart(t.info.id, RESUME_PROMPT, `лимит сброшен, продолжаю на «${free.name}»`);
+    const d = resumeDecision({ accounts: st.accounts, hits: limitHits, now, activeName });
+    if (d.kind === 'wait') {
+      t.info.resumeAt = now + 5 * 60_000; // usage not updated yet: look again soon
+      changed();
       continue;
     }
-    t.info.resumeAt = now + 5 * 60_000; // usage not updated yet: look again soon
-    changed();
+    if (d.kind === 'switch') {
+      try { accounts.switchTo(d.name); activeName = d.name; uuidCache.at = 0; }
+      catch { t.info.resumeAt = now + 5 * 60_000; changed(); continue; }
+    }
+    // The resume prompt goes out once per pause.
+    restart(t.info.id, takeResumePrompt(t.pause) ? RESUME_PROMPT : null, `лимит сброшен, продолжаю на «${d.name}»`);
   }
 }
 
 export const hasPaused = () => [...tabs.values()].some((t) => t.info.status === 'paused');
 
-// Live token counters while agents work (no persistence, just a UI update).
+// Live token counters while agents work (no persistence, just a UI update), the quiet state and
+// the restarts deferred until a tab is quiet.
 setInterval(() => {
   let any = false;
+  const uuid = activeUuid();
   // All tabs: claude writes the final answer to the transcript after the Stop hook,
   // so finished tabs need one more read. Unchanged files cost a single stat().
-  for (const t of tabs.values()) if (refreshStats(t)) any = true;
+  for (const t of tabs.values()) {
+    if (refreshStats(t)) any = true;
+    if (updateQuiet(t, uuid)) any = true;
+    if (checkDeferred(t, uuid)) any = true;
+  }
   if (any && events) events.update(listTabs());
 }, 4000);
 
 export function startLimitWatch() {
-  accounts.onRefreshed((st) => { proactiveSwitch(st); resumePaused(st); });
+  accounts.onAccounts((st) => { lastAccounts = st; uuidCache.at = 0; });
+  accounts.onRefreshed((st) => { lastAccounts = st; proactiveSwitch(st); resumePaused(st); });
   // Resets happen between usage polls: refresh as soon as a paused tab is due.
   setInterval(() => {
     if ([...tabs.values()].some((t) => t.info.status === 'paused' && t.info.resumeAt && Date.now() >= t.info.resumeAt)) {
@@ -488,20 +665,35 @@ export function startLimitWatch() {
   }, 60_000);
 }
 
-export function teamState(id: string): TeamState | null {
+// IPC input: a run slug, null (the run without a slug) or undefined (the default run).
+const slugArg = (slug: unknown): string | null | undefined =>
+  typeof slug === 'string' || slug === null ? slug : undefined;
+
+export function teamState(id: string, slug?: string | null): TeamState | null {
   const t = tabs.get(id);
   if (!t) return null;
   t.team.refresh(busy(t));
-  const st = t.team.state();
+  const st = t.team.state(slugArg(slug));
   t.info.team = t.team.summary();
   return st;
 }
 
-export function teamTimeline(id: string): TeamTimeline | null {
+export function teamTimeline(id: string, slug?: string | null): TeamTimeline | null {
   const t = tabs.get(id);
   if (!t) return null;
   t.team.refresh(busy(t));
-  return t.team.timeline();
+  return t.team.timeline(slugArg(slug));
+}
+
+// Design images are addressed by tab + run slug + file name only; the tracker validates the rest.
+export function teamImage(id: unknown, slug: unknown, name: unknown): string | null {
+  if (typeof id !== 'string' || typeof slug !== 'string' || typeof name !== 'string') return null;
+  return tabs.get(id)?.team.designImage(slug, name) ?? null;
+}
+
+export function teamImagePath(id: unknown, slug: unknown, name: unknown): string | null {
+  if (typeof id !== 'string' || typeof slug !== 'string' || typeof name !== 'string') return null;
+  return tabs.get(id)?.team.designImagePath(slug, name) ?? null;
 }
 
 export function teamFeed(id: string, agentId: string, from: number): AgentFeed | null {

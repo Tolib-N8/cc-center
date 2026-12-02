@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain, dialog, Notification, shell, nativeTheme, Menu, powerSaveBlocker, globalShortcut } from 'electron';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as tabs from './services/tabs';
@@ -9,8 +10,10 @@ import { listPermissions, onPermissions } from './services/permissions';
 import { computeStats } from './services/stats';
 import * as git from './services/git';
 import * as queue from './services/queue';
-import { createTray } from './services/tray';
-import type { TabInfo } from './shared';
+import { createTray, refreshTray } from './services/tray';
+import { leadAgentStatus } from './services/claudeArgs';
+import { shellEnv } from './services/env';
+import type { AppNavigate, TabInfo } from './shared';
 
 declare const __CCS_ROOT__: string;
 process.env.CCS_BIN_PATH ||= path.join(__CCS_ROOT__, 'bin', 'ccs.js');
@@ -58,17 +61,19 @@ function showWindow() {
   win!.show();
   app.focus({ steal: true });
 }
+// Bring the window up and send to the renderer once it has loaded (a fresh window is still loading).
+function showAndSend(channel: string, ...args: unknown[]) {
+  showWindow();
+  const go = () => send(channel, ...args);
+  if (win!.webContents.isLoading()) win!.webContents.once('did-finish-load', go); else go();
+}
 function registerHotkey() {
   if (hotkey.accelerator) globalShortcut.unregister(hotkey.accelerator);
   const acc = store.getState().settings.quickHotkey;
   let ok = false;
   if (acc) {
     try {
-      ok = globalShortcut.register(acc, () => {
-        showWindow();
-        const go = () => send('app:quickTask');
-        if (win!.webContents.isLoading()) win!.webContents.once('did-finish-load', go); else go();
-      });
+      ok = globalShortcut.register(acc, () => showAndSend('app:quickTask'));
     } catch { ok = false; }
   }
   hotkey = { accelerator: acc, ok };
@@ -104,11 +109,21 @@ function registerIpc() {
   h('tabs:setOption', (id, key, value) => tabs.setTabOption(id, key, value));
   h('tabs:paste', (id, text) => tabs.pasteSnippet(id, text));
   h('tabs:stale', () => tabs.staleTabs());
-  h('tabs:restartStale', () => tabs.restartStale());
+  h('tabs:restartStale', (deferBusy) => tabs.restartStale(deferBusy === true));
+  h('tabs:keepStale', () => tabs.keepStale());
   h('tabs:saved', () => tabs.savedTabs());
   h('tabs:backlog', (id) => tabs.backlog(id));
-  h('team:get', (id) => tabs.teamState(id));
-  h('team:timeline', (id) => tabs.teamTimeline(id));
+  h('team:get', (id, slug) => tabs.teamState(id, slug));
+  h('team:timeline', (id, slug) => tabs.teamTimeline(id, slug));
+  // Design images: the renderer names a tab, a run and a file; it never passes a path.
+  h('team:image', (id, slug, name) => tabs.teamImage(id, slug, name));
+  h('team:openImage', async (id, slug, name) => {
+    const p = tabs.teamImagePath(id, slug, name);
+    if (!p) return false;
+    return (await shell.openPath(p)) === '';
+  });
+  // Same env as the spawn, so CLAUDE_CONFIG_DIR from the login shell counts.
+  h('team:leadAvailable', (cwd) => (typeof cwd === 'string' && cwd ? leadAgentStatus(cwd, shellEnv(), os.homedir()) : null));
   h('team:feed', (id, agentId, from) => tabs.teamFeed(id, agentId, from));
   h('perm:list', () => listPermissions());
   h('queue:list', () => queue.listQueue());
@@ -121,7 +136,8 @@ function registerIpc() {
   // accounts
   h('accounts:state', () => accounts.accountsState());
   h('accounts:refresh', () => accounts.refreshUsage());
-  h('accounts:switch', (name) => accounts.switchTo(name));
+  // A manual switch restarts nothing: tabs on the previous account are offered (tabs:staleOffer).
+  h('accounts:switch', (name) => { accounts.switchTo(name); tabs.afterSwitch(); });
   h('accounts:add', (name) => accounts.addAccount(name));
   h('accounts:remove', (name) => accounts.removeAccount(name));
   h('accounts:rename', (a, b) => accounts.renameAccount(a, b));
@@ -179,7 +195,8 @@ app.whenReady().then(() => {
   registerIpc();
   tabs.startHookServer({
     data: (id, chunk, end) => send('pty:data', id, chunk, end),
-    update: (list) => { send('tabs:update', list); updateBadge(list); updateKeepAwake(); queueTickSoon(); },
+    update: (list) => { send('tabs:update', list); updateBadge(list); updateKeepAwake(); queueTickSoon(); refreshTray(); },
+    staleOffer: (s) => send('tabs:staleOffer', s),
     notice: (title, body) => {
       send('app:notice', `${title}. ${body}`);
       if (!store.getState().settings.notifications) return;
@@ -204,14 +221,20 @@ app.whenReady().then(() => {
       n.show();
     },
   });
-  onPermissions((list) => { send('perm:update', list); updateBadge(tabs.listTabs()); });
-  queue.onQueue((list) => { send('queue:update', list); updateKeepAwake(); });
+  onPermissions((list) => { send('perm:update', list); updateBadge(tabs.listTabs()); refreshTray(); });
+  queue.onQueue((list) => { send('queue:update', list); updateKeepAwake(); refreshTray(); });
   queue.startQueue({ createTab: tabs.createTab, listTabs: tabs.listTabs });
   tabs.startLimitWatch();
   accounts.onAccounts((s) => send('accounts:update', s));
   accounts.startPolling();
   createWindow();
-  createTray(() => { if (!win) createWindow(); win?.show(); });
+  createTray({
+    show: showWindow,
+    focusTab: (id) => showAndSend('tabs:focus', id),
+    openTeam: (tabId) => showAndSend('app:navigate', { view: 'agents', tabId, team: true } satisfies AppNavigate),
+    openQueue: () => showAndSend('app:navigate', { view: 'queue' } satisfies AppNavigate),
+    newTask: () => showAndSend('app:quickTask'),
+  });
   registerHotkey();
   app.on('activate', () => { if (!win) createWindow(); });
 });

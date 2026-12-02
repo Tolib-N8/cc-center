@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, X, RotateCcw, MessageSquareText, FolderOpen, FileDiff, LayoutGrid, Users } from 'lucide-react';
+import { Plus, X, RotateCcw, MessageSquareText, FolderOpen, FileDiff, LayoutGrid, Users, Crown } from 'lucide-react';
 import { useUi, set, run, openTab, get, answerPerm } from '../lib/store';
 import { PermissionCard } from '../components/PermissionCard';
 import { ChangesPanel, setChangesCount } from '../components/ChangesPanel';
@@ -8,6 +8,8 @@ import { api, type TabInfo } from '../lib/api';
 import { attach, fitTerm, focusTerm, dispose } from '../lib/terminals';
 import { MODELS, EFFORTS, MODES, STATUS_TEXT, shortPath, baseName, fmtTokens } from '../lib/format';
 import { Overview } from './Overview';
+import { decisionOf } from '../../electron/decision.ts';
+import { restartConfirmText } from '../../electron/services/quiet.ts';
 
 function TermHost({ id, visible }: { id: string; visible: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -37,14 +39,15 @@ export function TabStrip() {
         onClick={() => set({ agentsGrid: !grid })}><LayoutGrid size={14} /></button>
       {tabs.map((t) => (
         <div key={t.id} className={`tab nodrag${t.id === active && !grid ? ' on' : ''}`} onClick={() => set({ activeTab: t.id, agentsGrid: false })}
-          title={`${t.title}: ${STATUS_TEXT[t.status]}${t.statusText ? ', ' + t.statusText : ''}`}
+          title={`${t.agent === 'team-lead' ? 'Главный программист · ' : ''}${t.title}: ${STATUS_TEXT[t.status]}${t.statusText ? ', ' + t.statusText : ''}`}
           onAuxClick={(e) => { if (e.button === 1) close(t); }}>
           <span className={`dot ${t.status}`} />
+          {t.agent === 'team-lead' ? <Crown size={12} className="tab-agent" aria-label="главный программист" /> : null}
           <span className="t-title">{t.title}{t.worktree != null ? ' ⑂' : ''}</span>
           <button className="x" aria-label="Закрыть вкладку" onClick={(e) => { e.stopPropagation(); close(t); }}><X size={12} /></button>
         </div>
       ))}
-      <button className="newtab nodrag" title="Новая вкладка (⌘T)" onClick={() => set({ newTabOpen: true, newTabCwd: null })}><Plus size={15} /></button>
+      <button className="newtab nodrag" title="Новый агент (⌘T)" onClick={() => set({ newTabOpen: true, newTabCwd: null })}><Plus size={15} /></button>
     </>
   );
 }
@@ -89,19 +92,24 @@ function Toolbar({ t }: { t: TabInfo }) {
       <span className="status">
         {STATUS_TEXT[t.status]}{t.statusText ? `: ${t.statusText}` : ''}
         {t.accountName ? <span className="muted"> · {t.accountName}</span> : null}
+        {t.limitWarn ? <span style={{ color: 'var(--warn)' }} title="Вкладка ещё работает на прежнем аккаунте и перейдёт на новый, когда закончит"> · ⚠ {t.limitWarn}</span> : null}
         {t.usage ? <span className="muted" title={`Эта сессия: ${t.usage.turns} ход., вывод ${fmtTokens(t.usage.output)}, из кэша ${fmtTokens(t.usage.cacheRead)}`}> · {fmtTokens(t.usage.tokens)} ток.</span> : null}
         {preset ? <span className="muted"> · {preset.name}</span> : null}
       </span>
-      {t.team || teamOpen ? (
-        <button className={`btn ghost${teamOpen ? ' on' : ''}`} title="Сабагенты этой сессии и доска /team" onClick={() => set({ teamOpen: !teamOpen, changesOpen: false })}>
+      {t.team || teamOpen || t.agent === 'team-lead' ? (
+        <button className={`btn ghost${teamOpen ? ' on' : ''}`} title={decisionOf(t.status, t.statusText) ? 'Команда ждёт твоего решения' : 'Сабагенты этой сессии и доска /team'} onClick={() => set({ teamOpen: !teamOpen, changesOpen: false })}>
           <Users size={14} /> Команда{t.team?.running ? <span className="badge live">{t.team.running}</span> : t.team ? <span className="badge">{t.team.total}</span> : null}
+          {decisionOf(t.status, t.statusText) ? <span className="decision-chip">ждёт решения</span> : null}
         </button>
       ) : null}
       <button className={`btn ghost${changesOpen ? ' on' : ''}`} title="Изменения в папке агента (⌘⇧D)" onClick={() => set({ changesOpen: !changesOpen, teamOpen: false })}>
         <FileDiff size={14} /> Изменения{count ? <span className="badge">{count}</span> : null}
       </button>
       <button className="btn ghost" title="Шаблоны промптов (⌘K)" aria-label="Шаблоны промптов" onClick={() => set({ paletteOpen: true })}><MessageSquareText size={14} /></button>
-      <button className="btn ghost" title="Перезапустить claude с этой же сессией" onClick={() => { api.tabs.restart(t.id); focusTerm(t.id); }}><RotateCcw size={14} /></button>
+      <button className="btn ghost" title="Перезапустить claude с этой же сессией" onClick={() => {
+        if (!t.quiet && !confirm(restartConfirmText(t.runningAgents, t.busyReason))) return;
+        api.tabs.restart(t.id); focusTerm(t.id);
+      }}><RotateCcw size={14} /></button>
     </div>
   );
 }
@@ -112,7 +120,14 @@ function Banners() {
   const accounts = useUi((s) => s.accounts);
   const [saved, setSaved] = useState<any[]>([]);
   useEffect(() => { api.tabs.saved().then((x: any) => setSaved(get().tabs.length ? [] : x)); }, []);
-  const staleLive = stale.filter((id) => tabs.some((t) => t.id === id));
+  // Offered tabs that still run on another account (restarted ones drop out); live quiet state.
+  const name = accounts?.activeName ?? '';
+  const staleLive = stale
+    ? [...stale.quiet, ...stale.busy].map((id) => tabs.find((t) => t.id === id)).filter((t): t is TabInfo => !!t && t.status !== 'exited' && t.accountName !== accounts?.activeName)
+    : [];
+  const busyN = staleLive.filter((t) => !t.quiet).length;
+  const quietN = staleLive.length - busyN;
+  const one = busyN % 10 === 1 && busyN % 100 !== 11;
   return (
     <>
       {accounts && !accounts.hooksInstalled ? (
@@ -123,16 +138,21 @@ function Banners() {
       ) : null}
       {staleLive.length ? (
         <div className="banner">
-          <span className="grow">Вкладок на прежнем аккаунте: {staleLive.length}. Они продолжат работать на нём, пока ты их не перезапустишь.</span>
-          <button className="btn" onClick={() => { api.tabs.restartStale(); set({ staleTabs: [] }); }}>Перезапустить на «{accounts?.activeName}»</button>
-          <button className="btn ghost" onClick={() => set({ staleTabs: [] })}>Не сейчас</button>
+          <span className="grow">
+            Вкладок на прежнем аккаунте: {staleLive.length}.
+            {busyN ? ` ${busyN} ещё ${one ? 'работает' : 'работают'} — перезапущу ${one ? 'её' : 'их'} на «${name}», когда ${one ? 'закончит' : 'закончат'}.` : ''}
+          </span>
+          <button className="btn" onClick={() => { api.tabs.restartStale(true); set({ staleTabs: null }); }}>
+            {quietN ? `Перезапустить на «${name}»` : 'Перезапустить, когда закончат'}
+          </button>
+          <button className="btn ghost" title="Ничего не перезапускать: вкладки останутся на прежнем аккаунте" onClick={() => { api.tabs.keepStale(); set({ staleTabs: null }); }}>Оставить на прежнем аккаунте</button>
         </div>
       ) : null}
       {saved.length && !tabs.length ? (
         <div className="banner">
           <span className="grow">С прошлого запуска осталось вкладок: {saved.length} ({saved.map((s) => baseName(s.cwd)).join(', ')}).</span>
           <button className="btn" onClick={async () => {
-            for (const s of saved) await openTab({ cwd: s.cwd, presetId: s.presetId, resumeSessionId: s.sessionId, title: s.title });
+            for (const s of saved) await openTab({ cwd: s.cwd, presetId: s.presetId, resumeSessionId: s.sessionId, title: s.title, agent: s.agent });
             setSaved([]);
           }}>Восстановить</button>
           <button className="btn ghost" onClick={() => setSaved([])}>Скрыть</button>
@@ -150,7 +170,7 @@ function Empty() {
       <div className="empty-inner">
         <h1>Запусти агента</h1>
         <p>Каждая вкладка — настоящий Claude Code в своей папке. Вкладок может быть сколько угодно, а когда агенту что-то нужно, придёт уведомление.</p>
-        <button className="btn primary" onClick={() => set({ newTabOpen: true, newTabCwd: null })}><Plus size={14} /> Новая вкладка</button>
+        <button className="btn primary" onClick={() => set({ newTabOpen: true, newTabCwd: null })}><Plus size={14} /> Новый агент</button>
         {recent.length ? (
           <div className="quick">
             {recent.map((p) => (

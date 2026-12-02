@@ -3,9 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SubAgentInfo, TeamTimeline, ToolCat } from '../../lib/api';
 import { CAT, LEGEND_CATS, ROLE, roleOfType, hhmmss, dur } from './parts';
+import { agentLabel } from '../../lib/teamLabels.ts';
 
 const LABEL = 168, ROW = 30, AXIS = 24, BAR = 14, PAD_R = 18;
 const STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200].map((s) => s * 1000);
+
+const short = (s: string) => (s.length > 25 ? `${s.slice(0, 24)}…` : s);
 
 interface Tip { x: number; y: number; title: string; body?: string }
 
@@ -77,11 +80,11 @@ export function Timeline({ timeline, agents, selected, onSelect }: {
           const cy = rowY(i + 1);
           const role = a?.role ?? null;
           const x1 = x(l.start), x2 = Math.max(x1 + 3, x(l.end ?? timeline.now));
-          const name = role ? ROLE[role].label : a?.type || 'агент';
+          const name = a ? `${agentLabel(a)}${a.mode === 'discussion' ? ' · обсуждение' : ''}` : 'агент';
           return (
             <g key={l.agentId} className={`tl-lane${selected === l.agentId ? ' sel' : ''}`}>
               <text x={10} y={cy + 4} className="tl-label" onClick={() => onSelect(l.agentId)}>
-                <tspan className={`tl-role ${role ? ROLE[role].cls : 'r-other'}`}>●</tspan> {name}{a?.task ? ` ${a.task}` : ''}
+                <tspan className={`tl-role ${role ? ROLE[role].cls : 'r-other'}`}>●</tspan> {short(name + (a?.task ? ` ${a.task}` : ''))}
               </text>
               <rect x={x1} y={cy - BAR / 2} width={x2 - x1} height={BAR} rx={4} className={`tl-bar ${role ? ROLE[role].cls : 'r-other'}${l.end == null ? ' live' : ''}`}
                 onClick={() => onSelect(l.agentId)}

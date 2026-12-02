@@ -40,6 +40,9 @@ export interface PermissionInfo {
   alwaysLabel: string | null; // rules "always allow" adds; null = not offered
   agentType: string | null;   // set when a subagent asks (e.g. team-developer)
   at: number;
+  // The hook says the summary is the tool's whole relevant input, unmodified (no newline/tab,
+  // no ~ rewrite, not cut). False for an older hook. The tray offers Allow only when true.
+  exact: boolean;
 }
 
 export interface AppState {
@@ -67,8 +70,16 @@ export interface TabInfo {
   statusSince: number;        // when the current status started
   usage: { tokens: number; output: number; cacheRead: number; turns: number } | null; // this session so far
   lastText: string;           // the agent's last words (tail)
-  team: { running: number; total: number; phase: string | null } | null; // subagents of this session
+  team: { running: number; total: number; phase: string | null; slug: string | null; title: string | null } | null; // subagents of this session
+  agent: string | null;       // `claude --agent <name>` (e.g. team-lead), null = plain claude
+  quiet: boolean;             // a restart would interrupt nothing (lead idle, no agents, no permission, 20 s since the last write)
+  busyReason: string | null;  // why it is not quiet ("работают агенты: 2"), null when quiet
+  runningAgents: number;      // subagents of all runs still working
+  limitWarn: string | null;   // left on another account while working, and that account nears its limit
 }
+
+// Tabs still on the previous account after a switch (with a process and a session).
+export interface StaleTabs { quiet: string[]; busy: string[] }
 
 export interface NewTabRequest {
   cwd: string;
@@ -77,6 +88,7 @@ export interface NewTabRequest {
   resumeSessionId?: string;
   title?: string;
   prompt?: string;            // first message, sent right away
+  agent?: string | null;      // run as `claude --agent <name>` (whitelisted in main)
 }
 
 export interface UsageWindow { pct: number; locked: boolean; resetsAt: string | null }
@@ -157,7 +169,8 @@ export interface QueueItem {
 }
 
 // Subagents of a session and the /team workflow board (.team/<slug>/)
-export type TeamRole = 'architect' | 'developer' | 'qa' | 'reviewer' | 'security';
+export type TeamRole = 'architect' | 'designer' | 'developer' | 'qa' | 'reviewer' | 'security';
+export type AgentMode = 'discussion' | 'design' | 'design-qa';
 export interface SubAgentInfo {
   id: string;
   type: string;               // agent type, e.g. team-developer, Explore
@@ -173,9 +186,17 @@ export interface SubAgentInfo {
   lastText: string;
   cwd: string;                // worktree for isolated developers
   task: string | null;        // T2 / F1 for team developers
+  slug: string | null;        // .team/<slug> run this agent belongs to
+  profile: string | null;     // from the prompt's `## Your profile` block (no prompt text is kept)
+  level: 'senior' | 'middle' | null;
+  mode: AgentMode | null;     // discussion participants never count as working on a task
 }
 export interface TeamTask { id: string; title: string; wave: number | null; depends: string; kind: 'task' | 'fix'; status: 'todo' | 'running' | 'done' | 'merged' }
-export interface TeamReview { role: 'reviewer' | 'qa' | 'security'; round: number; blocker: number; major: number; minor: number; verdict: string | null; file: string }
+export interface TeamReview { role: 'reviewer' | 'qa' | 'security' | 'designer'; label: string; round: number; blocker: number; major: number; minor: number; verdict: string | null; file: string } // label = file stem
+// state.md of a run (source of truth for the phase when it maps)
+export interface TeamRunState { task: string | null; phase: string | null; branch: string | null; base: string | null; hired: string | null; nextStep: string | null; updated: string | null }
+export interface TeamStaffRow { role: string; profile: string; level: string; count: string; why: string; task: string | null }
+export interface TeamDiscussionNote { role: string; file: string; points: number }
 export interface TeamBoard {
   slug: string;
   dir: string;
@@ -184,11 +205,26 @@ export interface TeamBoard {
   phases: string[];
   tasks: TeamTask[];
   reviews: TeamReview[];
-  hasPlan: boolean;
+  hasPlan: boolean;           // hasPlan/hasReport and every *File: only for validated regular files
   hasReport: boolean;
   branch: string | null;
+  state: TeamRunState | null;
+  stateFile: string | null;
+  cancelled: boolean;
+  checkpoints: number[];      // phase indexes where the user decides
+  skipped: number[];          // past phases that did not happen in this run
+  staffing: TeamStaffRow[];
+  staffingFile: string | null;
+  discussion: TeamDiscussionNote[];
+  discussionLog: { accepted: number; rejected: number; open: number } | null;
+  designFile: string | null;
+  designImages: string[];     // file names in <slug>/design
+  profileFile: string | null; // .team/project-profile.md
 }
-export interface TeamState { agents: SubAgentInfo[]; board: TeamBoard | null }
+export interface TeamRunSummary { slug: string | null; title: string | null; phase: string | null; done: boolean; cancelled: boolean; start: number; lastAt: number; running: number; total: number }
+export interface TeamState { agents: SubAgentInfo[]; board: TeamBoard | null; runs: TeamRunSummary[]; run: string | null }
+export interface LeadAgentStatus { available: boolean; projectFile: string | null }
+export interface AppNavigate { view: 'agents' | 'queue'; tabId?: string; team?: boolean }
 
 // Timeline of a team run
 export interface LeadMark {

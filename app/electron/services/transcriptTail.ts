@@ -12,7 +12,7 @@ export interface LiveStats {
   toolCalls: number;
   lastTool: string;       // e.g. "Edit src/cache.js"
   lastText: string;       // tail of the last assistant text
-  firstPrompt: string;    // first user message (subagents: the task prompt), capped
+  firstPrompt: string;    // first user message (subagents: the task prompt), capped (sidechain 16000, else 4000)
   cwd: string;            // working folder seen in the transcript (worktree for subagents)
   lastAt: number;         // timestamp of the last line, ms
 }
@@ -36,7 +36,7 @@ export interface TailEvent {
   msg?: string;           // API message id (tools started in one message run in parallel)
   name?: string;          // tool name
   cat?: ToolCat;
-  input?: Record<string, unknown>; // lead mode: the bits we need (subagent_type, description, questions)
+  input?: Record<string, unknown>; // lead mode: the bits we need (subagent_type, description, questions, slug); never the prompt
   end?: number;
   error?: boolean;
   result?: string;        // start of the tool result
@@ -44,6 +44,27 @@ export interface TailEvent {
 export type EventMode = false | 'all' | 'lead';
 const MAX_EVENTS = 2000;
 const LEAD_TOOLS = new Set(['Agent', 'Task', 'AskUserQuestion', 'ExitPlanMode']);
+const PROMPT_CAP = 4000;
+const SIDECHAIN_PROMPT_CAP = 16000; // developer prompts paste the whole card before the .team/<slug>/ path
+
+// The workspace slug rule: ".../.team/<slug>/...", "mkdir -p .team/<slug>". An identical copy of
+// teamBoard.ts's rule (no cross-import). File names directly under .team are not slugs.
+const SLUG_IN_TEXT = /\.team\/([A-Za-z0-9][A-Za-z0-9._-]*)(?=$|[\/\s"'`)\]};,:])/g;
+const NOT_SLUG = /\.(?:md|json|txt|png|jpg|jpeg|svg)$/i;
+function slugsIn(text: string): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(SLUG_IN_TEXT)) if (!NOT_SLUG.test(m[1]) && !out.includes(m[1])) out.push(m[1]);
+  return out;
+}
+// Tool input fields that can name a workspace path (content: only its start).
+const SIGHT_FIELDS = ['file_path', 'path', 'command', 'prompt', 'pattern'] as const;
+const CONTENT_SCAN = 2000;
+function inputSlugs(input: any): string[] {
+  if (!input || typeof input !== 'object') return [];
+  const texts: string[] = SIGHT_FIELDS.map((k) => input[k]).filter((v): v is string => typeof v === 'string');
+  if (typeof input.content === 'string') texts.push(input.content.slice(0, CONTENT_SCAN));
+  return slugsIn(texts.join('\n'));
+}
 const resultText = (c: unknown): string => {
   if (typeof c === 'string') return c;
   if (Array.isArray(c)) return c.map((b: any) => (typeof b === 'string' ? b : b?.text ?? '')).join('\n');
@@ -88,6 +109,8 @@ export class TranscriptTail {
   events: TailEvent[] = [];
   private nextI = 0;
   private byTool = new Map<string, TailEvent>();
+  // Lead mode: the first time each .team slug appears in any tool input (a run exists from then on).
+  slugs = new Map<string, number>();
 
   readonly file: string;
   readonly sidechain: boolean; // true for subagent transcripts (every line is a sidechain)
@@ -110,7 +133,7 @@ export class TranscriptTail {
     try { size = fs.statSync(this.file).size; } catch { return false; }
     if (size < this.offset) { // rewritten: start over
       this.offset = 0; this.partial = ''; this.seen.clear(); this.seenTools.clear();
-      this.stats = empty(); this.events = []; this.byTool.clear(); this.nextI = 0;
+      this.stats = empty(); this.events = []; this.byTool.clear(); this.nextI = 0; this.slugs.clear();
     }
     if (size === this.offset) return false;
     const fd = fs.openSync(this.file, 'r');
@@ -156,7 +179,7 @@ export class TranscriptTail {
           this.push({ at, kind: 'prompt', label: isTeam ? tidy((text.match(/<command-args>([\s\S]*?)<\/command-args>/)?.[1] ?? text.replace(/<[^>]+>/g, ' ').replace(/^\s*\/?team\b/, '')).replace(/\s+/g, ' '), 300) : tidy(text, 4000), name: isTeam ? 'team' : undefined });
         }
       }
-      if (!isToolResult && text.trim() && !s.firstPrompt) s.firstPrompt = text.slice(0, 4000);
+      if (!isToolResult && text.trim() && !s.firstPrompt) s.firstPrompt = text.slice(0, this.sidechain ? SIDECHAIN_PROMPT_CAP : PROMPT_CAP);
       if (!isToolResult && text.trim() && !text.startsWith('<')) s.turns++;
     } else if (d.type === 'assistant' && d.message) {
       const content = Array.isArray(d.message.content) ? d.message.content : [];
@@ -177,11 +200,13 @@ export class TranscriptTail {
           } else if (this.mode === 'all') {
             this.push({ at, kind: 'tool', id: b.id, msg: d.message.id, name: b.name, cat: toolCategory(b.name), label: s.lastTool });
           } else if (this.mode === 'lead') {
+            if (at) for (const slug of inputSlugs(b.input)) if (!this.slugs.has(slug)) this.slugs.set(slug, at);
             const isMerge = b.name === 'Bash' && /\bgit\s+merge\b/.test(String(b.input?.command ?? ''));
             if (LEAD_TOOLS.has(b.name) || isMerge) {
               const i = b.input ?? {};
               this.push({ at, kind: 'tool', id: b.id, msg: d.message.id, name: isMerge ? 'merge' : b.name, cat: toolCategory(b.name), label: s.lastTool,
-                input: { subagent_type: i.subagent_type, description: i.description, questions: Array.isArray(i.questions) ? i.questions.map((q: any) => q?.question) : undefined, command: isMerge ? String(i.command).slice(0, 300) : undefined } });
+                input: { subagent_type: i.subagent_type, description: i.description, questions: Array.isArray(i.questions) ? i.questions.map((q: any) => q?.question) : undefined, command: isMerge ? String(i.command).slice(0, 300) : undefined,
+                  slug: b.name === 'Agent' || b.name === 'Task' ? slugsIn(typeof i.prompt === 'string' ? i.prompt : '')[0] : undefined } });
             }
           }
         }
