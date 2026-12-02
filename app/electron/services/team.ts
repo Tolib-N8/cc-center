@@ -8,7 +8,8 @@ import { execFileSync } from 'node:child_process';
 import { TranscriptTail } from './transcriptTail.ts';
 import { PHASES, readBoard, roleOf, slugFrom, taskIdFrom } from './teamBoard.ts';
 import { batches, leadMarks, runStart } from './teamTimeline.ts';
-import type { AgentFeed, SubAgentInfo, TeamBoard, TeamState, TeamTimeline } from '../shared';
+import { safeTeamDir } from './teamFiles.ts';
+import type { AgentFeed, SubAgentInfo, TabInfo, TeamBoard, TeamState, TeamTimeline } from '../shared';
 
 interface Entry { info: SubAgentInfo; tail: TranscriptTail; meta: string; metaDone: boolean; toolUseId: string | null }
 
@@ -47,7 +48,7 @@ export class TeamTracker {
     if (!e) {
       const file = path.join(this.dir!, `agent-${id}.jsonl`);
       e = {
-        info: { id, type: '', role: null, description: '', model: null, status: 'running', startedAt: Date.now(), endedAt: null, tokens: 0, toolCalls: 0, lastTool: '', lastText: '', cwd: '', task: null },
+        info: { id, type: '', role: null, description: '', model: null, status: 'running', startedAt: Date.now(), endedAt: null, tokens: 0, toolCalls: 0, lastTool: '', lastText: '', cwd: '', task: null, slug: null, profile: null, level: null, mode: null },
         tail: new TranscriptTail(file, true, 'all'), meta: path.join(this.dir!, `agent-${id}.meta.json`), metaDone: false, toolUseId: null,
       };
       try { e.info.startedAt = fs.statSync(file).birthtimeMs || e.info.startedAt; } catch {}
@@ -155,9 +156,9 @@ export class TeamTracker {
     const agents = this.agents();
     let value: TeamBoard | null = null;
     const root = this.gitRoot() ?? this.cwd;
-    const teamDir = path.join(root, '.team');
+    const teamDir = safeTeamDir(root);
     const slug = slugFrom(...[...this.entries.values()].map((e) => e.tail.stats.firstPrompt));
-    if (slug && fs.existsSync(path.join(teamDir, slug))) {
+    if (slug && teamDir && fs.existsSync(path.join(teamDir, slug))) {
       const branch = `team/${slug}`;
       let subjects: string[] = [];
       let hasBranch = false;
@@ -174,12 +175,12 @@ export class TeamTracker {
     return value;
   }
 
-  state(): TeamState { return { agents: this.agents(), board: this.teamBoard() }; }
+  state(): TeamState { return { agents: this.agents(), board: this.teamBoard(), runs: [], run: null }; }
 
-  summary(): { running: number; total: number; phase: string | null } | null {
+  summary(): NonNullable<TabInfo['team']> | null {
     const list = this.agents();
     if (!list.length) return null;
     const b = this.board.value;
-    return { running: list.filter((a) => a.status === 'running').length, total: list.length, phase: b ? PHASES[b.phase] : null };
+    return { running: list.filter((a) => a.status === 'running').length, total: list.length, phase: b ? PHASES[b.phase] : null, slug: b?.slug ?? null, title: b?.title ?? null };
   }
 }
