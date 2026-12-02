@@ -62,3 +62,45 @@ export function batches(agents: { id: string; startedAt: number; toolUseId: stri
   const startOf = new Map(agents.map((a) => [a.id, a.startedAt]));
   return cols.sort((a, b) => a.start - b.start).map((c) => c.ids.sort((x, y) => (startOf.get(x) ?? 0) - (startOf.get(y) ?? 0)));
 }
+
+// Starts of every /team prompt in the session, oldest first.
+export function teamStarts(lead: TailEvent[]): number[] {
+  return lead.filter((e) => e.kind === 'prompt' && e.name === 'team' && e.at).map((e) => e.at);
+}
+
+const PULL_MS = 10 * 60_000; // a /team prompt this long before a run's first sighting starts that run
+const GRACE_MS = 5000;       // a slug-less agent may start this much before its run's start
+
+export interface RunGroup { slug: string | null; start: number; agentIds: string[] }
+
+// Splits a session's agents into runs, one per .team slug, sorted by start.
+// - A run starts at its first sighting in the lead's tool inputs or at its first agent, whichever
+//   is earlier; a /team prompt up to 10 min before that pulls the start back to the prompt.
+// - Agents with a slug join that run. The others join the latest run that started by their own
+//   start (+5 s), so with overlapping runs they go to the newer one; agents older than every run
+//   form a run with slug null (always the first).
+// - Runs seen only in the lead's inputs (no agents yet) are kept.
+export function groupRuns(agents: { id: string; startedAt: number; slug: string | null }[], sightings: Map<string, number>, teamStarts: number[]): RunGroup[] {
+  const bySlug = new Map<string, RunGroup>();
+  const seen = (slug: string, at: number) => {
+    const r = bySlug.get(slug);
+    if (!r) bySlug.set(slug, { slug, start: at, agentIds: [] });
+    else r.start = Math.min(r.start, at);
+  };
+  for (const [slug, at] of sightings) seen(slug, at);
+  for (const a of agents) if (a.slug) seen(a.slug, a.startedAt);
+  const starts = teamStarts.filter((t) => Number.isFinite(t) && t > 0).sort((a, b) => a - b);
+  for (const r of bySlug.values()) {
+    const pull = starts.filter((t) => t <= r.start && r.start - t <= PULL_MS).pop();
+    if (pull != null) r.start = pull;
+  }
+  const runs = [...bySlug.values()].sort((a, b) => a.start - b.start || String(a.slug).localeCompare(String(b.slug)));
+  const loose: RunGroup = { slug: null, start: Infinity, agentIds: [] };
+  for (const a of [...agents].sort((x, y) => x.startedAt - y.startedAt)) {
+    let run = a.slug ? bySlug.get(a.slug) : undefined;
+    if (!run) for (const r of runs) if (r.start <= a.startedAt + GRACE_MS) run = r;
+    if (run) run.agentIds.push(a.id);
+    else { loose.agentIds.push(a.id); loose.start = Math.min(loose.start, a.startedAt); }
+  }
+  return loose.agentIds.length ? [loose, ...runs] : runs;
+}
