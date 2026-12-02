@@ -1,13 +1,15 @@
 // Shared pieces of the team screen: roles, phases, tasks, review rows.
+import { Flag } from 'lucide-react';
 import { api, type TeamBoard, type TeamTask, type TeamReview, type TeamRole, type ToolCat } from '../../lib/api';
+import { ROLE_LABEL, phaseShort, reviewLabel } from '../../lib/teamLabels.ts';
 
 export const ROLE: Record<TeamRole, { label: string; short: string; cls: string }> = {
-  architect: { label: 'Архитектор', short: 'Арх', cls: 'r-architect' },
-  developer: { label: 'Разработчик', short: 'Dev', cls: 'r-developer' },
-  designer: { label: 'Дизайнер', short: 'Диз', cls: 'r-designer' },
-  qa: { label: 'QA', short: 'QA', cls: 'r-qa' },
-  reviewer: { label: 'Ревьюер', short: 'Ревью', cls: 'r-reviewer' },
-  security: { label: 'Безопасность', short: 'Sec', cls: 'r-security' },
+  architect: { label: ROLE_LABEL.architect, short: 'Арх', cls: 'r-architect' },
+  developer: { label: ROLE_LABEL.developer, short: 'Dev', cls: 'r-developer' },
+  designer: { label: ROLE_LABEL.designer, short: 'Диз', cls: 'r-designer' },
+  qa: { label: ROLE_LABEL.qa, short: 'QA', cls: 'r-qa' },
+  reviewer: { label: ROLE_LABEL.reviewer, short: 'Ревью', cls: 'r-reviewer' },
+  security: { label: ROLE_LABEL.security, short: 'Sec', cls: 'r-security' },
 };
 
 export function roleOfType(type: string | null | undefined): TeamRole | null {
@@ -41,14 +43,27 @@ export const dur = (ms: number) => {
 };
 export const hhmmss = (t: number) => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-export function Phases({ b }: { b: TeamBoard }) {
+// `asking`: the decision banner is shown, so a current checkpoint step gets the attention style.
+export function Phases({ b, asking = false }: { b: TeamBoard; asking?: boolean }) {
   return (
-    <ol className="tm-phases" aria-label="Фазы работы команды">
+    <ol className={`tm-phases${b.cancelled ? ' cancelled' : ''}`} aria-label="Фазы работы команды">
       {b.phases.map((p, i) => {
-        // Steps the flow skipped: no architect (size S) or no fix rounds.
-        const skipped = i < b.phase && ((i === 0 && !b.hasPlan) || (i === 4 && !b.tasks.some((t) => t.kind === 'fix')));
-        const cls = skipped ? 'skip' : i < b.phase ? 'past' : i === b.phase ? 'now' : '';
-        return <li key={p} className={cls} title={skipped ? 'пропущено' : undefined} aria-current={i === b.phase ? 'step' : undefined}>{p}</li>;
+        const checkpoint = b.checkpoints.includes(i);
+        const skipped = i < b.phase && b.skipped.includes(i);
+        const now = i === b.phase;
+        const ask = asking && now && checkpoint;
+        const cls = [skipped ? 'skip' : i < b.phase ? 'past' : now ? 'now' : '', ask ? 'ask' : ''].filter(Boolean).join(' ');
+        const state = skipped ? 'пропущено' : now ? 'сейчас' : i < b.phase ? 'пройдено' : '';
+        const aria = [state, checkpoint ? 'контрольная точка' : '', ask ? 'ждёт твоего решения' : ''].filter(Boolean).join(', ');
+        return (
+          <li key={p} className={cls || undefined} title={p} aria-label={aria ? `${p} — ${aria}` : p} aria-current={now ? 'step' : undefined}>
+            {checkpoint ? <Flag className="ph-flag" size={11} strokeWidth={2} aria-hidden fill={ask ? 'currentColor' : 'none'} /> : null}
+            <span className="ph-name">{phaseShort(p)}</span>
+            {checkpoint ? <span className="sr-only">контрольная точка: решение за тобой</span> : null}
+            {skipped ? <span className="sr-only">пропущено</span> : null}
+            {ask ? <span className="sr-only">ждёт твоего решения</span> : null}
+          </li>
+        );
       })}
     </ol>
   );
@@ -80,14 +95,12 @@ export function Tasks({ tasks }: { tasks: TeamTask[] }) {
   );
 }
 
-const REVIEW_LABEL: Record<TeamReview['role'], string> = { reviewer: 'Ревью', qa: 'Тесты', security: 'Безопасность', designer: 'Дизайн' };
-
 export function Reviews({ reviews }: { reviews: TeamReview[] }) {
   return (
     <>
       {reviews.map((r) => (
-        <button key={r.role} className="tm-review" onClick={() => api.open(r.file)} title="Открыть находки">
-          <span className="tm-review-role">{REVIEW_LABEL[r.role]}</span>
+        <button key={r.label} className="tm-review" onClick={() => api.open(r.file)} title="Открыть находки">
+          <span className="tm-review-role">{reviewLabel(r)}</span>
           <span className="muted">раунд {r.round}</span>
           <span className={`sev b${r.blocker ? ' on' : ''}`}>{r.blocker} blocker</span>
           <span className={`sev m${r.major ? ' on' : ''}`}>{r.major} major</span>

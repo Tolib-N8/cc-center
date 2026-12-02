@@ -4,7 +4,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { X, ChevronRight } from 'lucide-react';
 import { api, type AgentFeed as Feed, type FeedEvent, type SubAgentInfo } from '../../lib/api';
 import { fmtTokens } from '../../lib/format';
-import { CAT, ROLE, roleClass, dur, hhmmss } from './parts';
+import { CAT, roleClass, dur, hhmmss } from './parts';
+import { agentLabel } from '../../lib/teamLabels.ts';
 
 function Step({ e, live, focused }: { e: FeedEvent; live: boolean; focused: boolean }) {
   const [open, setOpen] = useState(!!e.error);
@@ -80,12 +81,13 @@ export function AgentFeed({ tabId, agent, focus, onClose }: { tabId: string; age
     document.getElementById(`ev-${focus}`)?.scrollIntoView({ block: 'center' });
   }, [focus, events.length]);
 
-  const r = agent.role ? ROLE[agent.role] : null;
+  const label = agentLabel(agent);
   const live = agent.status === 'running';
   return (
     <div className="af">
       <div className="af-head">
-        <span className={`tm-role ${roleClass(agent.role)}`}>{r?.label ?? (agent.type || 'агент')}</span>
+        <span className={`tm-role ${roleClass(agent.role)}`} title={label}>{label}</span>
+        {agent.mode === 'discussion' ? <span className="tm-mode">Обсуждение</span> : null}
         {agent.task ? <span className="tm-task-id">{agent.task}</span> : null}
         <span className="af-title" title={agent.description}>{agent.description || 'без описания'}</span>
         <button className="icon-btn" title="Закрыть ленту" onClick={onClose}><X size={14} /></button>
