@@ -2,10 +2,15 @@
 // with what was handed over; the arrow into a running column is animated.
 import { Crown } from 'lucide-react';
 import type { SubAgentInfo, TeamTimeline } from '../../lib/api';
-import { ROLE, roleClass, dur } from './parts';
+import { roleClass, dur } from './parts';
+import { agentLabel } from '../../lib/teamLabels.ts';
 
 function handoff(col: SubAgentInfo[], next: SubAgentInfo[] | undefined): string {
   if (!next) return '';
+  const discussion = (c: SubAgentInfo[]) => c.some((a) => a.mode === 'discussion');
+  if (discussion(col)) return 'discussion/*.md';
+  if (col.some((a) => a.role === 'architect') && discussion(next)) return 'plan.md → обсуждение';
+  if (col.some((a) => a.role === 'designer' && a.mode === 'design')) return 'design.md';
   const roles = new Set(col.map((a) => a.role));
   if (roles.has('architect')) {
     const ids = next.map((a) => a.task).filter(Boolean);
@@ -18,12 +23,13 @@ function handoff(col: SubAgentInfo[], next: SubAgentInfo[] | undefined): string 
 }
 
 function Node({ a, selected, onSelect }: { a: SubAgentInfo; selected: boolean; onSelect: (id: string) => void }) {
-  const r = a.role ? ROLE[a.role] : null;
+  const label = agentLabel(a);
   const end = a.status === 'running' ? Date.now() : a.endedAt ?? a.startedAt;
   return (
     <button className={`fm-node ${a.status}${selected ? ' sel' : ''}`} onClick={() => onSelect(a.id)} title={a.description}>
       <span className="fm-node-top">
-        <span className={`tm-role ${roleClass(a.role)}`}>{r?.label ?? (a.type || 'агент')}</span>
+        <span className={`tm-role ${roleClass(a.role)}`} title={label}>{label}</span>
+        {a.mode === 'discussion' ? <span className="tm-mode">Обсуждение</span> : null}
         {a.task ? <span className="tm-task-id">{a.task}</span> : null}
         <span className="fm-state" aria-label={a.status === 'running' ? 'работает' : a.status === 'done' ? 'готово' : 'остановлен'}>
           {a.status === 'running' ? <span className="dot working" /> : a.status === 'done' ? '✓' : '⏸'}
