@@ -1,6 +1,7 @@
 // Tabs: each one is a real `claude` process in a PTY.
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -16,6 +17,7 @@ import * as accounts from './accounts';
 import { TranscriptTail } from './transcriptTail';
 import { TeamTracker } from './team';
 import { addPermission, answerPermission, releaseTab, pendingForTab } from './permissions';
+import { buildArgs as claudeArgs, initialModel, isAllowedAgent, leadAgentStatus } from './claudeArgs';
 import type { TeamState, TeamTimeline, AgentFeed, AccountsState, NewTabRequest, PermissionDecision, PermissionInfo, TabInfo, TabStatus } from '../shared';
 
 interface Tab {
@@ -58,7 +60,7 @@ function changed() {
   try {
     writeJsonAtomic(OPEN_TABS, [...tabs.values()].filter(resumable).map(({ info: t }) => ({
       cwd: t.cwd, sessionId: t.sessionId, presetId: t.presetId, title: t.title,
-      model: t.model, effort: t.effort, permissionMode: t.permissionMode,
+      model: t.model, effort: t.effort, permissionMode: t.permissionMode, agent: t.agent,
     })));
   } catch {}
 }
@@ -113,15 +115,23 @@ function setStatus(t: Tab, status: TabStatus, text = '') {
 }
 
 function buildArgs(t: Tab, opts: { resume?: string | null; prompt?: string | null; worktree?: string | null }) {
-  const a: string[] = [];
-  if (t.info.model) a.push('--model', t.info.model);
-  if (t.info.effort) a.push('--effort', t.info.effort);
-  if (t.info.permissionMode) a.push('--permission-mode', t.info.permissionMode);
-  if (t.appendSystemPrompt) a.push('--append-system-prompt', t.appendSystemPrompt);
-  if (opts.worktree != null) { a.push('--worktree'); if (opts.worktree) a.push(opts.worktree); }
-  if (opts.resume) a.push('--resume', opts.resume);
-  if (opts.prompt) a.push(opts.prompt);
-  return a;
+  return claudeArgs({
+    agent: t.info.agent, model: t.info.model, effort: t.info.effort, permissionMode: t.info.permissionMode,
+    appendSystemPrompt: t.appendSystemPrompt, ...opts,
+  });
+}
+
+const spawnCwd = (t: Tab) => (fs.existsSync(t.info.cwd) ? t.info.cwd : process.env.HOME!);
+
+// A project-level .claude/agents/team-lead.md would replace the user's own agent (Claude Code
+// resolves the project one first), so agent tabs in such a folder never start.
+const PROJECT_LEAD_REASON = 'В проекте свой .claude/agents/team-lead.md — режим «Главный программист» для этой папки отключён';
+const NO_LEAD_REASON = 'Агент team-lead не найден — режим «Главный программист» недоступен';
+function leadBlock(cwd: string, needUserFile: boolean): { reason: string; file: string | null } | null {
+  const st = leadAgentStatus(cwd, shellEnv(), os.homedir());
+  if (st.projectFile) return { reason: PROJECT_LEAD_REASON, file: st.projectFile };
+  if (needUserFile && !st.available) return { reason: NO_LEAD_REASON, file: null };
+  return null;
 }
 
 // node-pty's install script normally chmods spawn-helper; we skip install scripts,
@@ -145,7 +155,7 @@ function ensureSpawnHelper() {
 
 function spawn(t: Tab, args: string[]) {
   ensureSpawnHelper();
-  const cwd = fs.existsSync(t.info.cwd) ? t.info.cwd : process.env.HOME!;
+  const cwd = spawnCwd(t);
   t.accountUuid = accounts.activeUuid();
   t.info.accountName = accounts.activeName();
   const proc = pty.spawn(findClaude(), args, {
@@ -179,14 +189,22 @@ function spawn(t: Tab, args: string[]) {
 }
 
 export function createTab(req: NewTabRequest): TabInfo {
+  if (!req || typeof req.cwd !== 'string' || !req.cwd) throw new Error('Не указана папка');
   const preset = presetById(req.presetId);
+  // Whitelisted here, in main: the renderer (new-tab dialog, restored tabs) is not trusted with it.
+  const agent = isAllowedAgent(req.agent) ? req.agent : null;
+  if (agent) {
+    const block = leadBlock(fs.existsSync(req.cwd) ? req.cwd : process.env.HOME!, true);
+    if (block) throw new Error(block.reason);
+  }
   const id = randomUUID().slice(0, 8);
+  const folder = path.basename(req.cwd) || req.cwd;
   const t: Tab = {
     info: {
-      id, title: req.title || path.basename(req.cwd) || req.cwd, cwd: req.cwd, presetId: preset.id,
-      model: preset.model, effort: preset.effort, permissionMode: preset.permissionMode,
+      id, title: req.title || (agent ? `${folder} · главный программист` : folder), cwd: req.cwd, presetId: preset.id,
+      model: initialModel(agent, preset.model), effort: preset.effort, permissionMode: preset.permissionMode,
       worktree: req.worktree ?? null, sessionId: req.resumeSessionId ?? null,
-      status: 'starting', statusText: '', accountName: null, createdAt: Date.now(), resumeAt: null, statusSince: Date.now(), usage: null, lastText: '', team: null, agent: null,
+      status: 'starting', statusText: '', accountName: null, createdAt: Date.now(), resumeAt: null, statusSince: Date.now(), usage: null, lastText: '', team: null, agent,
     },
     appendSystemPrompt: preset.appendSystemPrompt, proc: null, accountUuid: null, restarting: false, transcript: null, restartWhenIdle: null, tail: null, team: new TeamTracker(req.cwd),
     out: '', flush: null, cols: 120, rows: 32, backlog: '', total: 0,
@@ -238,6 +256,15 @@ export function restart(id: string, prompt: string | null = null, banner?: strin
   t.proc = null;
   old?.kill();
   t.restarting = false;
+  // Every agent-tab spawn (restart, resume, option change, account switch) re-checks the folder.
+  const blocked = t.info.agent ? leadBlock(spawnCwd(t), false) : null;
+  if (blocked) {
+    emit(t, `\r\n\x1b[1;31m${blocked.reason}. Claude не запущен.\x1b[0m\r\n`);
+    if (blocked.file) emit(t, `\x1b[2m${blocked.file}\x1b[0m\r\n`);
+    setStatus(t, 'error', blocked.reason);
+    events.attention(t.info, 'error');
+    return;
+  }
   emit(t, '\x1b[2J\x1b[H');
   if (banner) emit(t, `\x1b[1;36m── ${banner} ──\x1b[0m\r\n`);
   spawn(t, buildArgs(t, { resume: resumable(t) ? t.info.sessionId : null, prompt }));
@@ -488,20 +515,35 @@ export function startLimitWatch() {
   }, 60_000);
 }
 
-export function teamState(id: string): TeamState | null {
+// IPC input: a run slug, null (the run without a slug) or undefined (the default run).
+const slugArg = (slug: unknown): string | null | undefined =>
+  typeof slug === 'string' || slug === null ? slug : undefined;
+
+export function teamState(id: string, slug?: string | null): TeamState | null {
   const t = tabs.get(id);
   if (!t) return null;
   t.team.refresh(busy(t));
-  const st = t.team.state();
+  const st = t.team.state(slugArg(slug));
   t.info.team = t.team.summary();
   return st;
 }
 
-export function teamTimeline(id: string): TeamTimeline | null {
+export function teamTimeline(id: string, slug?: string | null): TeamTimeline | null {
   const t = tabs.get(id);
   if (!t) return null;
   t.team.refresh(busy(t));
-  return t.team.timeline();
+  return t.team.timeline(slugArg(slug));
+}
+
+// Design images are addressed by tab + run slug + file name only; the tracker validates the rest.
+export function teamImage(id: unknown, slug: unknown, name: unknown): string | null {
+  if (typeof id !== 'string' || typeof slug !== 'string' || typeof name !== 'string') return null;
+  return tabs.get(id)?.team.designImage(slug, name) ?? null;
+}
+
+export function teamImagePath(id: unknown, slug: unknown, name: unknown): string | null {
+  if (typeof id !== 'string' || typeof slug !== 'string' || typeof name !== 'string') return null;
+  return tabs.get(id)?.team.designImagePath(slug, name) ?? null;
 }
 
 export function teamFeed(id: string, agentId: string, from: number): AgentFeed | null {
