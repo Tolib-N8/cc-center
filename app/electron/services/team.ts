@@ -19,6 +19,7 @@ interface Entry { info: SubAgentInfo; tail: TranscriptTail; meta: string; metaDo
 interface Run extends RunGroup { entries: Entry[] }
 
 const STALE_MS = 3 * 60_000; // unfinished agent with no new lines for this long while the tab is idle → stopped
+const SILENT_AGENT_MS = 10 * 60_000; // a `stopped` agent still counts as working for restarts this long
 const BOARD_TTL = 3000;
 const CANCELLED_LABEL = 'Отменено';
 const DONE_PHASE = PHASES.length - 1;
@@ -308,6 +309,22 @@ export class TeamTracker {
       runs: runs.map(summaryOf),
       run: run.slug,
     };
+  }
+
+  // What a restart of the tab would interrupt, across ALL runs of the session (call refresh() first).
+  // An agent the stale rule marked `stopped` (silent while the lead is idle) still counts while its
+  // transcript moved within SILENT_AGENT_MS: a long silent tool call is not a dead agent.
+  // pendingBackground stays 0: background Agent spawns are the agents above, and the completion
+  // notice of a background Bash could not be confirmed in Claude Code's transcript format.
+  activity(now = Date.now()): { runningAgents: number; pendingBackground: number; lastWriteAt: number } {
+    let runningAgents = 0;
+    let lastWriteAt = this.lead?.stats.lastAt ?? 0;
+    for (const e of this.entries.values()) {
+      const last = e.tail.stats.lastAt || 0;
+      lastWriteAt = Math.max(lastWriteAt, last);
+      if (e.info.status === 'running' || (e.info.status === 'stopped' && last && now - last < SILENT_AGENT_MS)) runningAgents++;
+    }
+    return { runningAgents, pendingBackground: 0, lastWriteAt };
   }
 
   summary(): NonNullable<TabInfo['team']> | null {

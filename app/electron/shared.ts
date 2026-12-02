@@ -69,7 +69,14 @@ export interface TabInfo {
   lastText: string;           // the agent's last words (tail)
   team: { running: number; total: number; phase: string | null; slug: string | null; title: string | null } | null; // subagents of this session
   agent: string | null;       // `claude --agent <name>` (e.g. team-lead), null = plain claude
+  quiet: boolean;             // a restart would interrupt nothing (lead idle, no agents, no permission, 20 s since the last write)
+  busyReason: string | null;  // why it is not quiet ("работают агенты: 2"), null when quiet
+  runningAgents: number;      // subagents of all runs still working
+  limitWarn: string | null;   // left on another account while working, and that account nears its limit
 }
+
+// Tabs still on the previous account after a switch (with a process and a session).
+export interface StaleTabs { quiet: string[]; busy: string[] }
 
 export interface NewTabRequest {
   cwd: string;

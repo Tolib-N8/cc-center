@@ -109,7 +109,8 @@ function registerIpc() {
   h('tabs:setOption', (id, key, value) => tabs.setTabOption(id, key, value));
   h('tabs:paste', (id, text) => tabs.pasteSnippet(id, text));
   h('tabs:stale', () => tabs.staleTabs());
-  h('tabs:restartStale', () => tabs.restartStale());
+  h('tabs:restartStale', (deferBusy) => tabs.restartStale(deferBusy === true));
+  h('tabs:keepStale', () => tabs.keepStale());
   h('tabs:saved', () => tabs.savedTabs());
   h('tabs:backlog', (id) => tabs.backlog(id));
   h('team:get', (id, slug) => tabs.teamState(id, slug));
@@ -135,7 +136,8 @@ function registerIpc() {
   // accounts
   h('accounts:state', () => accounts.accountsState());
   h('accounts:refresh', () => accounts.refreshUsage());
-  h('accounts:switch', (name) => accounts.switchTo(name));
+  // A manual switch restarts nothing: tabs on the previous account are offered (tabs:staleOffer).
+  h('accounts:switch', (name) => { accounts.switchTo(name); tabs.afterSwitch(); });
   h('accounts:add', (name) => accounts.addAccount(name));
   h('accounts:remove', (name) => accounts.removeAccount(name));
   h('accounts:rename', (a, b) => accounts.renameAccount(a, b));
@@ -194,6 +196,7 @@ app.whenReady().then(() => {
   tabs.startHookServer({
     data: (id, chunk, end) => send('pty:data', id, chunk, end),
     update: (list) => { send('tabs:update', list); updateBadge(list); updateKeepAwake(); queueTickSoon(); refreshTray(); },
+    staleOffer: (s) => send('tabs:staleOffer', s),
     notice: (title, body) => {
       send('app:notice', `${title}. ${body}`);
       if (!store.getState().settings.notifications) return;

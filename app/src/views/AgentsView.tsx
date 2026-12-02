@@ -9,6 +9,7 @@ import { attach, fitTerm, focusTerm, dispose } from '../lib/terminals';
 import { MODELS, EFFORTS, MODES, STATUS_TEXT, shortPath, baseName, fmtTokens } from '../lib/format';
 import { Overview } from './Overview';
 import { decisionOf } from '../../electron/decision.ts';
+import { restartConfirmText } from '../../electron/services/quiet.ts';
 
 function TermHost({ id, visible }: { id: string; visible: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -91,6 +92,7 @@ function Toolbar({ t }: { t: TabInfo }) {
       <span className="status">
         {STATUS_TEXT[t.status]}{t.statusText ? `: ${t.statusText}` : ''}
         {t.accountName ? <span className="muted"> · {t.accountName}</span> : null}
+        {t.limitWarn ? <span style={{ color: 'var(--warn)' }} title="Вкладка ещё работает на прежнем аккаунте и перейдёт на новый, когда закончит"> · ⚠ {t.limitWarn}</span> : null}
         {t.usage ? <span className="muted" title={`Эта сессия: ${t.usage.turns} ход., вывод ${fmtTokens(t.usage.output)}, из кэша ${fmtTokens(t.usage.cacheRead)}`}> · {fmtTokens(t.usage.tokens)} ток.</span> : null}
         {preset ? <span className="muted"> · {preset.name}</span> : null}
       </span>
@@ -104,7 +106,10 @@ function Toolbar({ t }: { t: TabInfo }) {
         <FileDiff size={14} /> Изменения{count ? <span className="badge">{count}</span> : null}
       </button>
       <button className="btn ghost" title="Шаблоны промптов (⌘K)" aria-label="Шаблоны промптов" onClick={() => set({ paletteOpen: true })}><MessageSquareText size={14} /></button>
-      <button className="btn ghost" title="Перезапустить claude с этой же сессией" onClick={() => { api.tabs.restart(t.id); focusTerm(t.id); }}><RotateCcw size={14} /></button>
+      <button className="btn ghost" title="Перезапустить claude с этой же сессией" onClick={() => {
+        if (!t.quiet && !confirm(restartConfirmText(t.runningAgents, t.busyReason))) return;
+        api.tabs.restart(t.id); focusTerm(t.id);
+      }}><RotateCcw size={14} /></button>
     </div>
   );
 }
@@ -115,7 +120,14 @@ function Banners() {
   const accounts = useUi((s) => s.accounts);
   const [saved, setSaved] = useState<any[]>([]);
   useEffect(() => { api.tabs.saved().then((x: any) => setSaved(get().tabs.length ? [] : x)); }, []);
-  const staleLive = stale.filter((id) => tabs.some((t) => t.id === id));
+  // Offered tabs that still run on another account (restarted ones drop out); live quiet state.
+  const name = accounts?.activeName ?? '';
+  const staleLive = stale
+    ? [...stale.quiet, ...stale.busy].map((id) => tabs.find((t) => t.id === id)).filter((t): t is TabInfo => !!t && t.status !== 'exited' && t.accountName !== accounts?.activeName)
+    : [];
+  const busyN = staleLive.filter((t) => !t.quiet).length;
+  const quietN = staleLive.length - busyN;
+  const one = busyN % 10 === 1 && busyN % 100 !== 11;
   return (
     <>
       {accounts && !accounts.hooksInstalled ? (
@@ -126,9 +138,14 @@ function Banners() {
       ) : null}
       {staleLive.length ? (
         <div className="banner">
-          <span className="grow">Вкладок на прежнем аккаунте: {staleLive.length}. Они продолжат работать на нём, пока ты их не перезапустишь.</span>
-          <button className="btn" onClick={() => { api.tabs.restartStale(); set({ staleTabs: [] }); }}>Перезапустить на «{accounts?.activeName}»</button>
-          <button className="btn ghost" onClick={() => set({ staleTabs: [] })}>Не сейчас</button>
+          <span className="grow">
+            Вкладок на прежнем аккаунте: {staleLive.length}.
+            {busyN ? ` ${busyN} ещё ${one ? 'работает' : 'работают'} — перезапущу ${one ? 'её' : 'их'} на «${name}», когда ${one ? 'закончит' : 'закончат'}.` : ''}
+          </span>
+          <button className="btn" onClick={() => { api.tabs.restartStale(true); set({ staleTabs: null }); }}>
+            {quietN ? `Перезапустить на «${name}»` : 'Перезапустить, когда закончат'}
+          </button>
+          <button className="btn ghost" title="Ничего не перезапускать: вкладки останутся на прежнем аккаунте" onClick={() => { api.tabs.keepStale(); set({ staleTabs: null }); }}>Оставить на прежнем аккаунте</button>
         </div>
       ) : null}
       {saved.length && !tabs.length ? (

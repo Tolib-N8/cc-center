@@ -13,6 +13,7 @@ export interface TrayTab {
   statusText: string;
   agent: string | null;
   team: { running: number; total: number; phase: string | null; title: string | null } | null;
+  warn?: string | null; // early warning: working on a previous account that nears its limit
 }
 // agentType is optional: the sublabel shows the role when the permission carries one.
 export type TrayPerm = PermissionInfo & { agentType?: string | null };
@@ -285,6 +286,7 @@ function agentItem(t: TrayTab): TrayItem {
   const title = tabTitle(t);
   const word = statusWord(t);
   const parts: string[] = [];
+  if (t.warn) parts.push(`⚠ ${t.warn}`);
   if (t.agent === 'team-lead') parts.push('главный программист');
   if (t.team) {
     parts.push(`команда ${t.team.running}/${t.team.total}`);
