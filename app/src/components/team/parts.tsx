@@ -4,6 +4,7 @@ import { api, type TeamBoard, type TeamTask, type TeamReview, type TeamRole, typ
 export const ROLE: Record<TeamRole, { label: string; short: string; cls: string }> = {
   architect: { label: 'Архитектор', short: 'Арх', cls: 'r-architect' },
   developer: { label: 'Разработчик', short: 'Dev', cls: 'r-developer' },
+  designer: { label: 'Дизайнер', short: 'Диз', cls: 'r-designer' },
   qa: { label: 'QA', short: 'QA', cls: 'r-qa' },
   reviewer: { label: 'Ревьюер', short: 'Ревью', cls: 'r-reviewer' },
   security: { label: 'Безопасность', short: 'Sec', cls: 'r-security' },
@@ -79,7 +80,7 @@ export function Tasks({ tasks }: { tasks: TeamTask[] }) {
   );
 }
 
-const REVIEW_LABEL: Record<TeamReview['role'], string> = { reviewer: 'Ревью', qa: 'Тесты', security: 'Безопасность' };
+const REVIEW_LABEL: Record<TeamReview['role'], string> = { reviewer: 'Ревью', qa: 'Тесты', security: 'Безопасность', designer: 'Дизайн' };
 
 export function Reviews({ reviews }: { reviews: TeamReview[] }) {
   return (
