@@ -186,7 +186,7 @@ export function createTab(req: NewTabRequest): TabInfo {
       id, title: req.title || path.basename(req.cwd) || req.cwd, cwd: req.cwd, presetId: preset.id,
       model: preset.model, effort: preset.effort, permissionMode: preset.permissionMode,
       worktree: req.worktree ?? null, sessionId: req.resumeSessionId ?? null,
-      status: 'starting', statusText: '', accountName: null, createdAt: Date.now(), resumeAt: null, statusSince: Date.now(), usage: null, lastText: '', team: null,
+      status: 'starting', statusText: '', accountName: null, createdAt: Date.now(), resumeAt: null, statusSince: Date.now(), usage: null, lastText: '', team: null, agent: null,
     },
     appendSystemPrompt: preset.appendSystemPrompt, proc: null, accountUuid: null, restarting: false, transcript: null, restartWhenIdle: null, tail: null, team: new TeamTracker(req.cwd),
     out: '', flush: null, cols: 120, rows: 32, backlog: '', total: 0,
