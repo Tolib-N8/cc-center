@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useUi, set, openTab, run, toast } from '../lib/store';
-import { api, type Preset } from '../lib/api';
+import { TriangleAlert } from 'lucide-react';
+import { api, type Preset, type LeadAgentStatus } from '../lib/api';
 import { labelOf, MODELS, EFFORTS, MODES, shortPath } from '../lib/format';
 
 export const presetSummary = (p: Preset) =>
@@ -19,6 +20,8 @@ export function NewTabDialog() {
   const [task, setTask] = useState('');
   const [when, setWhen] = useState<'now' | 'free' | 'time'>('now');
   const [time, setTime] = useState('03:00');
+  const [lead, setLead] = useState<LeadAgentStatus | null>(null);
+  const [useLead, setUseLead] = useState(false);
 
   useEffect(() => {
     if (!open || !app) return;
@@ -26,8 +29,17 @@ export function NewTabDialog() {
     const c = initialCwd ?? recent[0]?.path ?? '';
     setCwd(c);
     setPresetId(app.projects.find((p) => p.path === c)?.presetId ?? app.settings.defaultPresetId);
-    setWt(false); setWtName(''); setTask(''); setWhen('now');
+    setWt(false); setWtName(''); setTask(''); setWhen('now'); setUseLead(false);
   }, [open]);
+
+  // Whether the Chief Programmer mode is offered for this folder; the latest answer wins.
+  useEffect(() => {
+    if (!open || !cwd) { setLead(null); return; }
+    let stale = false;
+    setLead(null);
+    Promise.resolve(api.team.leadAvailable(cwd)).then((r: LeadAgentStatus) => { if (!stale) setLead(r); }).catch(() => { if (!stale) setLead(null); });
+    return () => { stale = true; };
+  }, [open, cwd]);
 
   if (!open || !app) return null;
   const close = () => set({ newTabOpen: false, newTabQuick: false });
@@ -40,10 +52,12 @@ export function NewTabDialog() {
     if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1);
     return d;
   };
+  const leadBlocked = !!lead?.projectFile;
+  const leadOn = useLead && when === 'now' && !!lead?.available && !leadBlocked;
   const start = async () => {
     if (!cwd) return;
     const worktree = wt ? wtName.trim() : null;
-    if (when === 'now') { openTab({ cwd, presetId, worktree, prompt: task.trim() || undefined }); return; }
+    if (when === 'now') { openTab({ cwd, presetId, worktree, prompt: task.trim() || undefined, ...(leadOn ? { agent: 'team-lead' as const } : {}) }); return; }
     const at = when === 'free' ? 'free' : atTime().toISOString();
     const r = await run(api.queue.add({ cwd, presetId, worktree, prompt: task, when: at }));
     if (!r) return;
@@ -53,8 +67,8 @@ export function NewTabDialog() {
 
   return (
     <div className="scrim" onMouseDown={(e) => { if (e.target === e.currentTarget) close(); }} onKeyDown={(e) => { if (e.key === 'Escape') close(); }}>
-      <div className="dialog" role="dialog" aria-label="Новая вкладка">
-        <h2>Новая вкладка</h2>
+      <div className="dialog" role="dialog" aria-label="Новый агент">
+        <h2>Новый агент</h2>
         <div className="row">
           <label className="lbl" htmlFor="nt-proj">Папка проекта</label>
           <div style={{ display: 'flex', gap: 8 }}>
@@ -74,6 +88,25 @@ export function NewTabDialog() {
               </button>
             ))}
           </div>
+        </div>
+        <div className="row" style={{ minHeight: 40 }}>
+          {lead?.available ? (
+            <>
+              <label className="check">
+                <input type="checkbox" checked={leadOn} disabled={leadBlocked || when !== 'now'} onChange={(e) => setUseLead(e.target.checked)} /> Главный программист
+              </label>
+              {leadBlocked ? (
+                <p className="hint" style={{ display: 'flex', gap: 6, alignItems: 'flex-start', color: 'var(--text)' }}>
+                  <TriangleAlert size={12} style={{ color: 'var(--warn)', flex: 'none', marginTop: 3 }} aria-hidden />
+                  В проекте свой .claude/agents/team-lead.md — он заменил бы твой. Режим для этой папки отключён
+                </p>
+              ) : (
+                <p className="hint" style={{ marginLeft: 24 }}>
+                  {when !== 'now' ? 'Только для запуска сейчас: очередь этот режим не поддерживает' : 'Claude Code с агентом team-lead: сам собирает команду и ведёт задачу по шагам'}
+                </p>
+              )}
+            </>
+          ) : null}
         </div>
         <div className="row">
           <label className="check"><input type="checkbox" checked={wt} onChange={(e) => setWt(e.target.checked)} /> Работать в отдельном git worktree</label>

@@ -1,6 +1,6 @@
 // Tiny global store for the renderer (no extra deps).
 import { useSyncExternalStore } from 'react';
-import { api, type TabInfo, type AccountsState, type AppState, type PermissionInfo, type PermissionDecision, type QueueItem } from './api';
+import { api, type TabInfo, type AccountsState, type AppState, type PermissionInfo, type PermissionDecision, type QueueItem, type AppNavigate } from './api';
 
 export type View = 'agents' | 'queue' | 'sessions' | 'usage' | 'settings';
 
@@ -60,6 +60,15 @@ export async function init() {
   api.accounts.onUpdate((accounts: AccountsState) => set({ accounts }));
   api.perm.onUpdate((perms: PermissionInfo[]) => set({ perms }));
   api.tabs.onFocus((id: string) => set({ view: 'agents', activeTab: id }));
+  api.onNavigate((n: AppNavigate) => {
+    if (n?.view === 'queue') set({ view: 'queue' });
+    else if (n?.view === 'agents' && typeof n.tabId === 'string') {
+      const id = n.tabId;
+      set((s) => (s.tabs.some((t) => t.id === id)
+        ? { view: 'agents', activeTab: id, agentsGrid: false, changesOpen: false, teamOpen: !!n.team }
+        : {}));
+    }
+  });
   api.queue.onUpdate((queue: QueueItem[]) => set({ queue }));
   api.onNotice((text: string) => toast(text));
   api.onQuickTask(() => set({ newTabOpen: true, newTabCwd: null, newTabQuick: true }));
