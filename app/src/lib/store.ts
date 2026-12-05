@@ -1,6 +1,6 @@
 // Tiny global store for the renderer (no extra deps).
 import { useSyncExternalStore } from 'react';
-import { api, type TabInfo, type AccountsState, type AppState, type PermissionInfo, type PermissionDecision, type QueueItem, type AppNavigate } from './api';
+import { api, type TabInfo, type AccountsState, type AppState, type PermissionInfo, type PermissionDecision, type QueueItem, type AppNavigate, type Review } from './api';
 import type { StaleTabs } from '../../electron/shared';
 
 export type View = 'agents' | 'queue' | 'sessions' | 'usage' | 'settings';
@@ -20,6 +20,8 @@ interface UiState {
   perms: PermissionInfo[];
   changesOpen: boolean;
   teamOpen: boolean;
+  reviewOpen: boolean;
+  reviews: Review[];
   agentsGrid: boolean;
   queue: QueueItem[];
   changesCount: Record<string, number>;
@@ -27,7 +29,7 @@ interface UiState {
 
 let state: UiState = {
   view: 'agents', tabs: [], activeTab: null, accounts: null, app: null,
-  newTabOpen: false, newTabCwd: null, newTabQuick: false, paletteOpen: false, toast: null, staleTabs: null, perms: [], changesOpen: false, teamOpen: false, agentsGrid: false, changesCount: {}, queue: [],
+  newTabOpen: false, newTabCwd: null, newTabQuick: false, paletteOpen: false, toast: null, staleTabs: null, perms: [], changesOpen: false, teamOpen: false, reviewOpen: false, reviews: [], agentsGrid: false, changesCount: {}, queue: [],
 };
 const subs = new Set<() => void>();
 
@@ -66,16 +68,17 @@ export async function init() {
     else if (n?.view === 'agents' && typeof n.tabId === 'string') {
       const id = n.tabId;
       set((s) => (s.tabs.some((t) => t.id === id)
-        ? { view: 'agents', activeTab: id, agentsGrid: false, changesOpen: false, teamOpen: !!n.team }
+        ? { view: 'agents', activeTab: id, agentsGrid: false, changesOpen: false, teamOpen: !!n.team, reviewOpen: !!n.review }
         : {}));
     }
   });
   api.queue.onUpdate((queue: QueueItem[]) => set({ queue }));
+  api.review.onUpdate((reviews: Review[]) => set({ reviews }));
   api.onNotice((text: string) => toast(text));
   api.tabs.onStaleOffer((s: StaleTabs) => set({ staleTabs: s }));
   api.onQuickTask(() => set({ newTabOpen: true, newTabCwd: null, newTabQuick: true }));
-  const [tabs, accounts, app, perms, queue] = await Promise.all([api.tabs.list(), api.accounts.state(), api.store.get(), api.perm.list(), api.queue.list()]);
-  set((s) => ({ tabs, accounts: s.accounts ?? accounts, app, perms, queue, activeTab: s.activeTab ?? tabs[0]?.id ?? null }));
+  const [tabs, accounts, app, perms, queue, reviews] = await Promise.all([api.tabs.list(), api.accounts.state(), api.store.get(), api.perm.list(), api.queue.list(), api.review.list()]);
+  set((s) => ({ tabs, accounts: s.accounts ?? accounts, app, perms, queue, reviews, activeTab: s.activeTab ?? tabs[0]?.id ?? null }));
 }
 
 export async function openTab(req: Parameters<typeof api.tabs.create>[0]) {

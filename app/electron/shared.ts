@@ -28,6 +28,8 @@ export interface Settings {
   switchAt: number;                // switch accounts ahead of the limit at this 5h %, 0 = off
   queueParallel: number;           // max queued tasks running at once
   quickHotkey: string;             // global shortcut for a quick task ('' = off), Electron accelerator
+  autoReview: boolean;             // review every change an agent makes, when it finishes a task
+  reviewModel: string;             // model of the reviewer (sonnet by default)
 }
 
 export type PermissionDecision = 'allow' | 'always' | 'deny' | 'terminal';
@@ -224,7 +226,7 @@ export interface TeamBoard {
 export interface TeamRunSummary { slug: string | null; title: string | null; phase: string | null; done: boolean; cancelled: boolean; start: number; lastAt: number; running: number; total: number }
 export interface TeamState { agents: SubAgentInfo[]; board: TeamBoard | null; runs: TeamRunSummary[]; run: string | null }
 export interface LeadAgentStatus { available: boolean; projectFile: string | null }
-export interface AppNavigate { view: 'agents' | 'queue'; tabId?: string; team?: boolean }
+export interface AppNavigate { view: 'agents' | 'queue'; tabId?: string; team?: boolean; review?: boolean }
 
 // Timeline of a team run
 export interface LeadMark {
@@ -265,3 +267,33 @@ export interface FeedEvent {
   result?: string;
 }
 export interface AgentFeed { agentId: string; events: FeedEvent[]; next: number }
+
+// Auto-review: a fresh read-only agent checks what a tab's agent changed, after every task.
+export type ReviewSeverity = 'critical' | 'major' | 'minor';
+export type ReviewVerdict = 'ok' | 'warn' | 'block';
+export interface ReviewFinding {
+  severity: ReviewSeverity;
+  file: string;
+  line: number | null;
+  title: string;   // what breaks, for a person who does not read code
+  detail: string;  // why and where, 1-3 sentences
+}
+export interface Review {
+  id: string;
+  tabId: string;
+  tabTitle: string;
+  root: string;
+  base: string;          // git tree before the change
+  target: string;        // git tree after the change
+  files: string[];       // changed files
+  trigger: 'auto' | 'manual';
+  status: 'running' | 'done' | 'error';
+  verdict: ReviewVerdict | null;
+  summary: string;
+  findings: ReviewFinding[];
+  error: string | null;
+  costUsd: number | null;
+  startedAt: number;
+  finishedAt: number | null;
+  sentToAgent: boolean;  // "Исправить" was pressed
+}

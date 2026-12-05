@@ -65,6 +65,17 @@ function General() {
         <span className="lbl">Разрешения агентов</span>
         <label className="check"><input type="checkbox" checked={app.settings.answerPermissionsInApp} onChange={(e) => setS({ answerPermissionsInApp: e.target.checked })} />
           Показывать запросы карточками в приложении, отвечать можно не открывая вкладку</label>
+        <span className="lbl">Автопроверка</span>
+        <label className="check"><input type="checkbox" checked={app.settings.autoReview} onChange={(e) => setS({ autoReview: e.target.checked })} />
+          Когда агент закончил задачу и изменил код, отдельный агент проверяет изменения (только чтение, ≈ $0,05–0,10 за проверку)</label>
+        <span className="lbl">Модель проверки</span>
+        <span className="check">
+          <select value={app.settings.reviewModel} onChange={(e) => setS({ reviewModel: e.target.value })}>
+            <option value="sonnet">Sonnet (рекомендуется)</option>
+            <option value="opus">Opus (точнее, дороже)</option>
+            <option value="haiku">Haiku (дешевле, слабее)</option>
+          </select>
+        </span>
         <span className="lbl">Очередь задач</span>
         <span className="check">
           <select value={app.settings.queueParallel} onChange={(e) => setS({ queueParallel: Number(e.target.value) })}>

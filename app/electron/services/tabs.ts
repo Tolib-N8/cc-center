@@ -270,9 +270,26 @@ export function createTab(req: NewTabRequest): TabInfo {
   return t.info;
 }
 
+// Other services (auto-review) follow what tabs do without tabs knowing about them.
+type TabEventListener = (event: string, tab: TabInfo) => void;
+const tabListeners = new Set<TabEventListener>();
+export function onTabEvent(fn: TabEventListener) { tabListeners.add(fn); return () => tabListeners.delete(fn); }
+function tabEvent(event: string, tab: TabInfo) { for (const l of tabListeners) { try { l(event, tab); } catch { /* a listener must not break tabs */ } } }
+
+export function getTab(id: string): TabInfo | null { return tabs.get(id)?.info ?? null; }
+
+/** Put text into the agent's prompt and submit it, as if the user typed it. */
+export function submitPrompt(id: string, text: string) {
+  const t = tabs.get(id);
+  if (!t?.proc) return;
+  t.proc.write(`\x1b[200~${text}\x1b[201~`);
+  setTimeout(() => t.proc?.write('\r'), 150);
+}
+
 export function closeTab(id: string) {
   const t = tabs.get(id);
   if (!t) return;
+  tabEvent('Closed', t.info);
   releaseTab(id);
   t.restarting = true;
   t.proc?.kill();
@@ -523,6 +540,7 @@ function onHook(msg: any) {
       break;
     default: changed();
   }
+  tabEvent(msg.event, t.info);
 }
 
 // A PermissionRequest hook keeps its socket open and waits for our answer.

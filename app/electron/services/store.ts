@@ -44,6 +44,7 @@ export function getState(): AppState {
     settings: {
       autoSwitch: true, notifications: true, defaultPresetId: 'default',
       answerPermissionsInApp: true, switchAt: 90, queueParallel: 2, quickHotkey: 'Command+Shift+Space',
+      autoReview: true, reviewModel: 'sonnet',
       ...(saved.settings ?? {}),
     },
   };

@@ -31,6 +31,7 @@ const api = {
   },
   perm: { list: invoke('perm:list'), answer: invoke('perm:answer'), onUpdate: on('perm:update') },
   queue: { list: invoke('queue:list'), add: invoke('queue:add'), remove: invoke('queue:remove'), runNow: invoke('queue:runNow'), onUpdate: on('queue:update') },
+  review: { list: invoke('review:list'), run: invoke('review:run'), fix: invoke('review:fix'), dismiss: invoke('review:dismiss'), onUpdate: on('review:update') },
   onNotice: on('app:notice'),
   onQuickTask: on('app:quickTask'),
   onNavigate: on('app:navigate'),

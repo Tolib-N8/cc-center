@@ -10,9 +10,12 @@ import { listPermissions, onPermissions } from './services/permissions';
 import { computeStats } from './services/stats';
 import * as git from './services/git';
 import * as queue from './services/queue';
+import * as review from './services/review';
+import { findClaude } from './services/env';
 import { createTray, refreshTray } from './services/tray';
 import { leadAgentStatus } from './services/claudeArgs';
 import { shellEnv } from './services/env';
+import type { Review } from './shared';
 import type { AppNavigate, TabInfo } from './shared';
 
 declare const __CCS_ROOT__: string;
@@ -131,6 +134,11 @@ function registerIpc() {
   h('queue:remove', (id) => queue.removeTask(id));
   h('queue:runNow', (id) => queue.runNow(id));
   h('perm:answer', (id, decision) => tabs.answer(id, decision));
+  // auto-review
+  h('review:list', () => review.listReviews());
+  h('review:run', async (tabId) => { const r = await review.review(tabId, 'manual'); return typeof r === 'string' ? r : null; });
+  h('review:fix', (id) => review.sendToAgent(id));
+  h('review:dismiss', (id) => review.dismiss(id));
   ipcMain.on('pty:write', (_e, id, data) => tabs.write(id, data));
   ipcMain.on('pty:resize', (_e, id, cols, rows) => tabs.resize(id, cols, rows));
   // accounts
@@ -222,6 +230,27 @@ app.whenReady().then(() => {
     },
   });
   onPermissions((list) => { send('perm:update', list); updateBadge(tabs.listTabs()); refreshTray(); });
+  review.startReviews({
+    settings: () => store.getState().settings,
+    tab: (id) => tabs.getTab(id),
+    run: review.claudeRunner(findClaude(), shellEnv),
+    paste: (id, text) => tabs.submitPrompt(id, text),
+    finished: (r: Review) => {
+      if (!r.verdict || r.verdict === 'ok' || !store.getState().settings.notifications) return;
+      const n = new Notification({
+        title: `${r.tabTitle}: ${r.verdict === 'block' ? '🔴 автопроверка нашла критичное' : '🟡 автопроверка нашла замечания'}`,
+        body: r.findings[0] ? `${r.findings[0].title}${r.findings.length > 1 ? ` (+${r.findings.length - 1})` : ''}` : r.summary,
+      });
+      n.on('click', () => { showWindow(); send('app:navigate', { view: 'agents', tabId: r.tabId, review: true } satisfies AppNavigate); });
+      n.show();
+    },
+  });
+  review.onReviews((list) => send('review:update', list));
+  tabs.onTabEvent((event, tab) => {
+    if (event === 'UserPromptSubmit') void review.onPrompt(tab);
+    else if (event === 'Stop') review.onStop(tab);
+    else if (event === 'Closed') review.forgetTab(tab.id);
+  });
   queue.onQueue((list) => { send('queue:update', list); updateKeepAwake(); refreshTray(); });
   queue.startQueue({ createTab: tabs.createTab, listTabs: tabs.listTabs });
   tabs.startLimitWatch();
