@@ -91,6 +91,43 @@ async function capturePreview(wcId: number, rect: PreviewElement['rect'] | null,
   return file;
 }
 
+/** Phone/tablet emulation of a preview page: mobile viewport, touch, mobile user agent. null = desktop. */
+async function emulatePreview(wcId: number, device: { ua: string; dpr: number } | null) {
+  const wc = webContents.fromId(wcId);
+  if (!wc || wc.isDestroyed() || wc.session !== session.fromPartition(PREVIEW_PARTITION)) throw new Error('превью не найдено');
+  const dbg = wc.debugger;
+  if (!dbg.isAttached()) dbg.attach('1.3');
+  if (device) {
+    await dbg.sendCommand('Emulation.setUserAgentOverride', { userAgent: device.ua, platform: /iPhone|iPad/.test(device.ua) ? 'iPhone' : 'Linux armv8l' });
+    await dbg.sendCommand('Emulation.setDeviceMetricsOverride', { width: 0, height: 0, deviceScaleFactor: device.dpr, mobile: true });
+    await dbg.sendCommand('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  } else {
+    await dbg.sendCommand('Emulation.setUserAgentOverride', { userAgent: wc.session.getUserAgent() });
+    await dbg.sendCommand('Emulation.clearDeviceMetricsOverride');
+    await dbg.sendCommand('Emulation.setTouchEmulationEnabled', { enabled: false });
+  }
+  wc.reload(); // the server may render a different page for a phone
+}
+
+/** A screenshot as a data URL, for the marker editor. Only files in the shots folder. */
+function readShot(file: string): string {
+  const p = path.resolve(String(file));
+  if (!p.startsWith(SHOTS_DIR + path.sep)) throw new Error('можно открыть только скриншоты CC Center');
+  return `data:image/png;base64,${fs.readFileSync(p).toString('base64')}`;
+}
+
+/** Save an image the user pasted, dropped or marked up. */
+function saveShot(dataUrl: string, tag: string): string {
+  const m = String(dataUrl).match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) throw new Error('это не картинка');
+  const buf = Buffer.from(m[2], 'base64');
+  if (buf.length > 25 * 1024 * 1024) throw new Error('картинка больше 25 МБ');
+  fs.mkdirSync(SHOTS_DIR, { recursive: true });
+  const file = path.join(SHOTS_DIR, `${new Date().toISOString().replace(/[:.]/g, '-')}-${String(tag || 'image').replace(/\W/g, '')}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`);
+  fs.writeFileSync(file, buf);
+  return file;
+}
+
 function cleanShots() {
   try {
     const old = Date.now() - 7 * 86400_000;
@@ -235,6 +272,9 @@ function registerIpc() {
   h('runner:stop', (root) => runner.stop(root));
   h('runner:logs', (root, name) => runner.logs(root, name));
   h('preview:capture', (wcId, rect, tag) => capturePreview(wcId, rect ?? null, String(tag || 'page').replace(/\W/g, '')));
+  h('preview:emulate', (wcId, device) => emulatePreview(wcId, device ?? null));
+  h('preview:readShot', (file) => readShot(file));
+  h('preview:saveShot', (dataUrl, tag) => saveShot(dataUrl, tag));
   h('preview:ask', (tabId, text) => runner.askAgent(tabId, String(text), tabs.getTab(tabId), tabs.submitPrompt));
   ipcMain.on('pty:write', (_e, id, data) => tabs.write(id, data));
   ipcMain.on('pty:resize', (_e, id, cols, rows) => tabs.resize(id, cols, rows));

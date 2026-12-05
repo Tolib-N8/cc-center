@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import {
   AppWindow, X, Play, Square, RotateCw, ArrowLeft, ArrowRight, Crosshair, ScrollText, Maximize2, Minimize2,
-  Sparkles, Send, AlertTriangle, Loader2, Trash2, Plus,
+  Sparkles, Send, AlertTriangle, Loader2, Trash2, Plus, Highlighter, Smartphone, ImagePlus,
 } from 'lucide-react';
+import { MarkerEditor } from './MarkerEditor';
 import { api, type PreviewElement, type PreviewError, type RunRecipe, type RunService, type RunState, type TabInfo } from '../lib/api';
 import { run, set, toast, useUi } from '../lib/store';
 import { focusTerm } from '../lib/terminals';
@@ -16,6 +17,26 @@ type WebviewEl = HTMLElement & {
 interface Draft { element: PreviewElement | null; shots: { element?: string | null; page?: string | null }; withErrors: boolean; ask: string }
 
 const STATUS_TEXT = { stopped: 'остановлен', starting: 'запускается', running: 'работает', failed: 'ошибка' } as const;
+
+// Phone and tablet views of the preview (viewport width, height, pixel ratio, browser).
+export const DEVICES = {
+  desktop: { label: 'Компьютер', w: 0, h: 0, dpr: 1, ua: '' },
+  iphone: { label: 'iPhone', w: 393, h: 852, dpr: 3, ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1' },
+  android: { label: 'Android', w: 412, h: 915, dpr: 2.625, ua: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36' },
+  ipad: { label: 'iPad', w: 820, h: 1180, dpr: 2, ua: 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1' },
+} as const;
+type DeviceId = keyof typeof DEVICES;
+const deviceLabel = (d: DeviceId) => (d === 'desktop' ? null : `${DEVICES[d].label} (${DEVICES[d].w}×${DEVICES[d].h})`);
+const imageFile = (items: DataTransferItemList | FileList | null | undefined): File | null => {
+  for (const it of Array.from((items ?? []) as ArrayLike<DataTransferItem | File>)) {
+    const f = it instanceof File ? it : it.kind === 'file' ? it.getAsFile() : null;
+    if (f && /^image\/(png|jpeg|webp)$/.test(f.type)) return f;
+  }
+  return null;
+};
+const asDataUrl = (f: File) => new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = () => rej(r.error); r.readAsDataURL(f); });
+const shortUrl = (u: string) => { try { const x = new URL(u); return /^(localhost|127\.0\.0\.1|\[::1\])$/.test(x.hostname) ? `${x.pathname}${x.search}${x.hash}` : u; } catch { return u; } };
+interface Marker { src: string; source: 'preview' | 'image'; element: PreviewElement | null; elementShot: string | null }
 
 // ---------------------------------------------------------------- recipe: learn, edit, approve
 
@@ -76,6 +97,7 @@ function Learn({ state, onManual }: { state: RunState; onManual: () => void }) {
         <button className="btn primary" disabled={busy} onClick={learn}>{busy ? <Loader2 size={13} className="spin" /> : <Sparkles size={13} />} {busy ? 'Изучаю проект… (~30 с)' : 'Научить запуску'}</button>
         <button className="btn ghost" disabled={busy} onClick={onManual}>Задать вручную</button>
       </div>
+      <div className="pv-dropzone"><ImagePlus size={15} /> Есть скриншот с телефона или из приложения? Вставь его ⌘V или перетащи сюда: обведёшь место маркером и отправишь агенту.</div>
       <div className="muted pv-small">ИИ только читает проект и предлагает команды. Запустятся они после твоего подтверждения.</div>
     </div>
   );
@@ -94,7 +116,12 @@ export function PreviewPanel({ tab }: { tab: TabInfo }) {
   const [errors, setErrors] = useState<PreviewError[]>([]);
   const [errorsOpen, setErrorsOpen] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const [addr, setAddr] = useState('');
+  const [marker, setMarker] = useState<Marker | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [device, setDevice] = useState<DeviceId>(() => (localStorage.getItem(`ccs.preview.device.${tab.cwd}`) as DeviceId) || 'desktop');
+  const emulated = useRef<string>('');
+  const [addr, setAddr] = useState('');      // what the address field shows: the path on a local site
+  const [pageUrl, setPageUrl] = useState(''); // the full address, for the agent
   const [nav, setNav] = useState({ back: false, fwd: false });
   const host = useRef<HTMLDivElement>(null);
   const wv = useRef<WebviewEl | null>(null);
@@ -127,8 +154,8 @@ export function PreviewPanel({ tab }: { tab: TabInfo }) {
     el.className = 'pv-webview';
     host.current.appendChild(el);
     wv.current = el;
-    const syncNav = () => { try { setAddr(el.getURL()); setNav({ back: el.canGoBack(), fwd: el.canGoForward() }); } catch { /* not ready */ } };
-    const onReady = () => { wcId.current = el.getWebContentsId(); syncNav(); };
+    const syncNav = () => { try { const u = el.getURL(); setPageUrl(u); setAddr(shortUrl(u)); setNav({ back: el.canGoBack(), fwd: el.canGoForward() }); } catch { /* not ready */ } };
+    const onReady = () => { wcId.current = el.getWebContentsId(); syncNav(); applyDevice(); };
     const onConsole = (e: any) => {
       const lvl = e.level;
       if (lvl === 3 || lvl === 'error') addError('console', `${String(e.message).slice(0, 500)}${e.sourceId ? ` (${String(e.sourceId).replace(/^https?:\/\/[^/]+/, '')}:${e.line ?? e.lineNumber ?? ''})` : ''}`);
@@ -194,10 +221,67 @@ export function PreviewPanel({ tab }: { tab: TabInfo }) {
     setErrorsOpen(false);
   }
 
+  // Phone/tablet view: emulate once per page process and device (emulation reloads the page).
+  function applyDevice(d: DeviceId = deviceRef.current) {
+    const id = wcId.current;
+    if (id == null) return;
+    const key = `${id}:${d}`;
+    if (emulated.current === key || (emulated.current === '' && d === 'desktop')) { emulated.current = key; return; }
+    emulated.current = key;
+    const dev = DEVICES[d];
+    run(api.preview.emulate(id, d === 'desktop' ? null : { ua: dev.ua, dpr: dev.dpr }));
+  }
+  const deviceRef = useRef(device);
+  useEffect(() => {
+    deviceRef.current = device;
+    localStorage.setItem(`ccs.preview.device.${tab.cwd}`, device);
+    applyDevice(device);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [device]);
+
+  // Screenshot with a marker: from the preview, or an image pasted/dropped (a phone screenshot).
+  async function markPreview(element: PreviewElement | null = null, elementShot: string | null = null) {
+    const page = await shot(null, 'page');
+    if (!page) return;
+    const src = (await run(api.preview.readShot(page))) as string | undefined;
+    if (src) { setDraft(null); setMarker({ src, source: 'preview', element, elementShot }); }
+  }
+  async function markImage(f: File) {
+    try { setMarker({ src: await asDataUrl(f), source: 'image', element: null, elementShot: null }); }
+    catch { toast('Не получилось прочитать картинку', true); }
+  }
+  async function sendMarked(dataUrl: string, ask: string, marked: boolean): Promise<boolean> {
+    if (!marker) return false;
+    const file = (await run(api.preview.saveShot(dataUrl, marked ? 'marked' : 'shot'))) as string | undefined;
+    if (!file) return false;
+    const text = composeAsk({
+      ask, source: marker.source, url: marker.source === 'preview' ? pageUrl || url : null,
+      device: marker.source === 'preview' ? deviceLabel(device) : null, element: marker.element,
+      shots: marked ? { marked: file, element: marker.elementShot } : { page: file, element: marker.elementShot },
+    });
+    const r = (await run(api.preview.ask(tab.id, text))) as string | undefined;
+    if (r === 'sent' || r === 'queued') { toast(r === 'sent' ? 'Отправлено агенту' : 'Агент занят: отправлю, когда он закончит'); setMarker(null); return true; }
+    if (r) toast(r, true);
+    return false;
+  }
+
+  // ⌘V of an image while the panel is open: a screenshot from the phone (Universal Clipboard) or anywhere.
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const f = imageFile(e.clipboardData?.items);
+      if (!f) return;
+      e.preventDefault(); e.stopPropagation();
+      void markImage(f);
+    };
+    window.addEventListener('paste', onPaste, true);
+    return () => window.removeEventListener('paste', onPaste, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   async function sendDraft() {
     if (!draft) return;
     if (!draft.ask.trim() && !(draft.withErrors && errors.length)) { toast('Напиши, что изменить', true); return; }
-    const text = composeAsk({ ask: draft.ask, url: addr || url || '', element: draft.element, shots: draft.shots, errors: draft.withErrors ? errors : [] });
+    const text = composeAsk({ ask: draft.ask, url: pageUrl || url || '', device: deviceLabel(device), element: draft.element, shots: draft.shots, errors: draft.withErrors ? errors : [] });
     const r = (await run(api.preview.ask(tab.id, text))) as string | undefined;
     if (r === 'sent') { toast('Отправлено агенту'); setDraft(null); }
     else if (r === 'queued') { toast('Агент занят: отправлю, когда он закончит'); setDraft(null); }
@@ -269,7 +353,10 @@ export function PreviewPanel({ tab }: { tab: TabInfo }) {
   } else body = null;
 
   return (
-    <aside className={`changes preview${wide ? ' wide' : ''}`} aria-label="Превью">
+    <aside className={`changes preview${wide ? ' wide' : ''}${dragOver ? ' drag' : ''}`} aria-label="Превью"
+      onDragOver={(e) => { if (Array.from(e.dataTransfer.items).some((i) => i.kind === 'file')) { e.preventDefault(); setDragOver(true); } }}
+      onDragLeave={(e) => { if (e.currentTarget === e.target) setDragOver(false); }}
+      onDrop={(e) => { e.preventDefault(); setDragOver(false); const f = imageFile(e.dataTransfer.files); if (f) void markImage(f); else toast('Перетащи картинку: png, jpg или webp', true); }}>
       {head}
       {url && !editing ? (
         <div className="pv-bar">
@@ -284,6 +371,13 @@ export function PreviewPanel({ tab }: { tab: TabInfo }) {
               <AlertTriangle size={13} /> {errors.reduce((n, e) => n + e.count, 0)}
             </button>
           ) : null}
+          <label className="pv-device-sel" title="Как на телефоне или планшете: ширина экрана, мобильный браузер, сенсорный экран">
+            <Smartphone size={13} />
+            <select value={device} onChange={(e) => setDevice(e.target.value as DeviceId)}>
+              {(Object.keys(DEVICES) as DeviceId[]).map((d) => <option key={d} value={d}>{DEVICES[d].label}</option>)}
+            </select>
+          </label>
+          <button className="btn pv-pick" title="Скриншот с маркером: обведи место и попроси агента" onClick={() => markPreview()}><Highlighter size={13} /> Маркер</button>
           <button className={`btn${picking ? ' primary' : ''} pv-pick`} title="Указать элемент и попросить агента (⌘⇧E). Esc — отмена" onClick={() => togglePick()}>
             <Crosshair size={13} /> {picking ? 'Кликни по элементу' : 'Указать'}
           </button>
@@ -299,7 +393,8 @@ export function PreviewPanel({ tab }: { tab: TabInfo }) {
           </div>
         </div>
       ) : null}
-      <div className="pv-stage" ref={host} hidden={!url || editing}>{picking ? <div className="pv-picking-hint">Наведи на элемент и кликни · Esc — отмена</div> : null}</div>
+      <div className={`pv-stage${device !== 'desktop' ? ' device' : ''}`} ref={host} hidden={!url || editing}
+        style={device !== 'desktop' ? ({ '--dev-w': `${DEVICES[device].w}px`, '--dev-h': `${DEVICES[device].h}px` } as CSSProperties) : undefined}>{picking ? <div className="pv-picking-hint">Наведи на элемент и кликни · Esc — отмена</div> : null}</div>
       {body}
       {logsOpen && st?.recipe ? (
         <div className="pv-logs">
@@ -328,9 +423,16 @@ export function PreviewPanel({ tab }: { tab: TabInfo }) {
             ) : <span className="muted pv-small">Агент получит скриншоты, адрес и описание элемента</span>}
             <span style={{ flex: 1 }} />
             <button className="btn ghost" onClick={() => setDraft(null)}>Отмена</button>
+            <button className="btn ghost" title="Открыть скриншот и обвести место маркером" onClick={() => markPreview(draft.element, draft.shots.element ?? null)}><Highlighter size={13} /> Маркером</button>
             <button className="btn primary" onClick={sendDraft} title="⌘⏎"><Send size={13} /> Отправить агенту</button>
           </div>
         </div>
+      ) : null}
+      {dragOver ? <div className="pv-drop-hint"><ImagePlus size={22} /> Отпусти картинку: обведёшь место и отправишь агенту</div> : null}
+      {marker ? (
+        <MarkerEditor src={marker.src}
+          title={marker.source === 'image' ? 'Скриншот для агента' : `Скриншот превью${deviceLabel(device) ? ` · ${deviceLabel(device)}` : ''}`}
+          onSend={sendMarked} onCancel={() => setMarker(null)} />
       ) : null}
     </aside>
   );

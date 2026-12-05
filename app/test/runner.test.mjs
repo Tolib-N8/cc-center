@@ -155,3 +155,13 @@ test('dev servers left by a crashed app are killed on the next start, unrelated 
   other.kill('SIGKILL');
   assert.equal(fs.existsSync(file), false);
 });
+
+test('mobile view and marker screenshots reach the agent; a pasted phone screenshot needs no preview', () => {
+  const m = composeAsk({ ask: 'кнопка уезжает за край', url: 'http://localhost:3000/', device: 'iPhone (393×852)', shots: { marked: '/s/marked.png' } });
+  assert.match(m, /мобильном виде: iPhone \(393×852\)/);
+  assert.match(m, /отмечено красным маркером[^\n]*\/s\/marked\.png/);
+  const p = composeAsk({ ask: 'тут текст обрезан', source: 'image', shots: { marked: '/s/phone.png' } });
+  assert.match(p, /^Правка по скриншоту/);
+  assert.doesNotMatch(p, /превью обновится/);
+  assert.doesNotMatch(p, /страница undefined/);
+});

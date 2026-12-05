@@ -35,7 +35,7 @@ const api = {
     project: invoke('runner:project'), learn: invoke('runner:learn'), setRecipe: invoke('runner:setRecipe'), forget: invoke('runner:forget'),
     start: invoke('runner:start'), stop: invoke('runner:stop'), logs: invoke('runner:logs'), onUpdate: on('runner:update'),
   },
-  preview: { capture: invoke('preview:capture'), ask: invoke('preview:ask'), onNet: on('preview:net'), onAgentDone: on('preview:agentDone') },
+  preview: { capture: invoke('preview:capture'), ask: invoke('preview:ask'), emulate: invoke('preview:emulate'), readShot: invoke('preview:readShot'), saveShot: invoke('preview:saveShot'), onNet: on('preview:net'), onAgentDone: on('preview:agentDone') },
   review: { list: invoke('review:list'), run: invoke('review:run'), fix: invoke('review:fix'), dismiss: invoke('review:dismiss'), onUpdate: on('review:update') },
   onNotice: on('app:notice'),
   onQuickTask: on('app:quickTask'),
