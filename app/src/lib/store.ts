@@ -21,6 +21,7 @@ interface UiState {
   changesOpen: boolean;
   teamOpen: boolean;
   reviewOpen: boolean;
+  previewOpen: boolean;
   reviews: Review[];
   agentsGrid: boolean;
   queue: QueueItem[];
@@ -29,7 +30,7 @@ interface UiState {
 
 let state: UiState = {
   view: 'agents', tabs: [], activeTab: null, accounts: null, app: null,
-  newTabOpen: false, newTabCwd: null, newTabQuick: false, paletteOpen: false, toast: null, staleTabs: null, perms: [], changesOpen: false, teamOpen: false, reviewOpen: false, reviews: [], agentsGrid: false, changesCount: {}, queue: [],
+  newTabOpen: false, newTabCwd: null, newTabQuick: false, paletteOpen: false, toast: null, staleTabs: null, perms: [], changesOpen: false, teamOpen: false, reviewOpen: false, previewOpen: false, reviews: [], agentsGrid: false, changesCount: {}, queue: [],
 };
 const subs = new Set<() => void>();
 
@@ -68,7 +69,7 @@ export async function init() {
     else if (n?.view === 'agents' && typeof n.tabId === 'string') {
       const id = n.tabId;
       set((s) => (s.tabs.some((t) => t.id === id)
-        ? { view: 'agents', activeTab: id, agentsGrid: false, changesOpen: false, teamOpen: !!n.team, reviewOpen: !!n.review }
+        ? { view: 'agents', activeTab: id, agentsGrid: false, changesOpen: false, teamOpen: !!n.team, reviewOpen: !!n.review, previewOpen: false }
         : {}));
     }
   });

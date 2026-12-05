@@ -606,3 +606,51 @@ table.data td.n, table.data th.n { text-align: right; }
 .rv-meta { font-size: 11.5px; }
 .rv-actions { display: flex; gap: 6px; }
 .rv-actions .btn { font-size: 12px; padding: 4px 10px; }
+
+/* Live preview */
+.changes.preview { width: min(52%, 760px); }
+.changes.preview.wide { width: 74%; max-width: none; }
+.pv-head .pv-btn { font-size: 12px; padding: 3px 8px; }
+.icon-btn.on { color: var(--text); background: var(--panel-2); }
+.pv-bar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.pv-addr { flex: 1; min-width: 0; }
+.pv-addr .input { width: 100%; font-size: 12px; padding: 4px 8px; }
+.pv-pick { font-size: 12px; padding: 4px 10px; white-space: nowrap; }
+.pv-errbtn { color: var(--err); font-size: 12px; padding: 3px 8px; }
+.pv-stage { flex: 1; min-height: 0; position: relative; background: #fff; }
+.pv-stage[hidden] { display: none; }
+.pv-webview { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+.pv-picking-hint { position: absolute; z-index: 2; top: 8px; left: 50%; transform: translateX(-50%); background: #1d4ed8; color: #fff; font-size: 12px; padding: 4px 12px; border-radius: 999px; pointer-events: none; box-shadow: 0 4px 14px rgba(0,0,0,.25); }
+.pv-empty { flex: 1; display: grid; align-content: center; justify-items: center; gap: 10px; padding: 24px; text-align: center; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.pv-empty svg { color: var(--info); }
+.pv-empty-title { color: var(--text); font-weight: 600; font-size: 15px; }
+.pv-small { font-size: 12px; }
+.pv-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pv-actions.center { justify-content: center; }
+.pv-actions .btn { font-size: 12.5px; padding: 5px 11px; }
+.pv-recipe { flex: 1; overflow: auto; padding: 14px; display: grid; gap: 10px; align-content: start; }
+.pv-recipe-title { font-weight: 600; font-size: 14px; }
+.pv-warn { display: flex; gap: 8px; padding: 9px 11px; border-radius: 8px; font-size: 12.5px; line-height: 1.45; color: var(--text); background: color-mix(in srgb, var(--warn) 14%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); }
+.pv-warn svg { color: var(--warn); flex: none; margin-top: 2px; }
+.pv-svc { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.pv-svc-row { display: flex; gap: 6px; align-items: center; }
+.pv-svc .input { font-size: 12.5px; padding: 5px 8px; }
+.pv-name { width: 34%; font-weight: 600; }
+.pv-cwd { flex: 1; }
+.input.mono, .pv-log { font-family: ui-monospace, 'SF Mono', Menlo, monospace; }
+.pv-svcs { display: grid; gap: 3px; font-size: 12px; }
+.pv-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 6px; background: var(--muted); vertical-align: 1px; }
+.pv-dot.running, .pv-svc-st.running .pv-dot { background: var(--ok); }
+.pv-dot.starting, .pv-svc-st.starting .pv-dot { background: var(--info); animation: rv-pulse 1.2s ease-in-out infinite; }
+.pv-dot.failed, .pv-svc-st.failed .pv-dot { background: var(--err); }
+.pv-errors { max-height: 34%; overflow: auto; padding: 8px 10px; border-bottom: 1px solid var(--line); display: grid; gap: 4px; font-size: 12px; background: color-mix(in srgb, var(--err) 6%, var(--bg)); }
+.pv-err { font-family: ui-monospace, Menlo, monospace; font-size: 11.5px; line-height: 1.4; word-break: break-all; }
+.pv-err b { color: var(--err); font-family: -apple-system, system-ui, sans-serif; font-weight: 600; margin-right: 4px; }
+.pv-logs { height: 34%; min-height: 120px; display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.pv-logs-head { display: flex; align-items: center; gap: 2px; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.pv-tab { background: none; border: 0; color: var(--muted); font-size: 12px; padding: 3px 8px; border-radius: 5px; cursor: pointer; }
+.pv-tab.on { color: var(--text); background: var(--panel-2); }
+.pv-log { flex: 1; margin: 0; overflow: auto; padding: 8px 10px; font-size: 11.5px; line-height: 1.45; background: var(--term-bg); color: #d6dbe6; white-space: pre-wrap; word-break: break-all; }
+.pv-draft { display: grid; gap: 8px; padding: 10px; border-top: 1px solid var(--line); background: var(--panel); }
+.pv-draft textarea { resize: vertical; font-size: 13px; line-height: 1.45; }
+.pv-chip { justify-self: start; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 9px; border-radius: 999px; background: color-mix(in srgb, var(--info) 16%, transparent); color: var(--text); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

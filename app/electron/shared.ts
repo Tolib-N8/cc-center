@@ -297,3 +297,11 @@ export interface Review {
   finishedAt: number | null;
   sentToAgent: boolean;  // "Исправить" was pressed
 }
+
+// Live preview: a project's dev servers and what the user points at on its page.
+export interface RunService { name: string; cwd: string; cmd: string; url: string | null }
+export interface RunRecipe { services: RunService[]; warnings: string[]; approved: boolean }
+export interface RunServiceState { name: string; cwd: string; cmd: string; status: 'stopped' | 'starting' | 'running' | 'failed'; url: string | null; code: number | null; external: boolean }
+export interface RunState { root: string; recipe: RunRecipe | null; services: RunServiceState[]; url: string | null; ready: boolean }
+export interface PreviewElement { selector: string; tag: string; text: string; role: string | null; testid: string | null; nearby: string; rect: { x: number; y: number; width: number; height: number } }
+export interface PreviewError { kind: 'console' | 'network'; text: string; count: number; at: number }

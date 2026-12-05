@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, X, RotateCcw, MessageSquareText, FolderOpen, FileDiff, LayoutGrid, Users, Crown } from 'lucide-react';
+import { Plus, X, RotateCcw, MessageSquareText, FolderOpen, FileDiff, LayoutGrid, Users, Crown, AppWindow } from 'lucide-react';
 import { useUi, set, run, openTab, get, answerPerm } from '../lib/store';
 import { PermissionCard } from '../components/PermissionCard';
 import { ChangesPanel, setChangesCount } from '../components/ChangesPanel';
+import { PreviewPanel } from '../components/PreviewPanel';
 import { ReviewPanel, latestReview, reviewClass, VerdictIcon, VERDICT } from '../components/ReviewPanel';
 import { TeamView } from './TeamView';
 import { api, type TabInfo } from '../lib/api';
@@ -60,6 +61,7 @@ function Toolbar({ t }: { t: TabInfo }) {
   const changesOpen = useUi((s) => s.changesOpen);
   const teamOpen = useUi((s) => s.teamOpen);
   const reviewOpen = useUi((s) => s.reviewOpen);
+  const previewOpen = useUi((s) => s.previewOpen);
   const rv = useUi((s) => latestReview(s.reviews, t.id));
   const count = useUi((s) => s.changesCount[t.id]);
   // Keep the "changes" count fresh even while the panel is closed (cheap git status).
@@ -102,17 +104,21 @@ function Toolbar({ t }: { t: TabInfo }) {
         {preset ? <span className="muted"> · {preset.name}</span> : null}
       </span>
       {t.team || teamOpen || t.agent === 'team-lead' ? (
-        <button className={`btn ghost${teamOpen ? ' on' : ''}`} title={decisionOf(t.status, t.statusText) ? 'Команда ждёт твоего решения' : 'Сабагенты этой сессии и доска /team'} onClick={() => set({ teamOpen: !teamOpen, changesOpen: false, reviewOpen: false })}>
+        <button className={`btn ghost${teamOpen ? ' on' : ''}`} title={decisionOf(t.status, t.statusText) ? 'Команда ждёт твоего решения' : 'Сабагенты этой сессии и доска /team'} onClick={() => set({ teamOpen: !teamOpen, changesOpen: false, reviewOpen: false, previewOpen: false })}>
           <Users size={14} /> Команда{t.team?.running ? <span className="badge live">{t.team.running}</span> : t.team ? <span className="badge">{t.team.total}</span> : null}
           {decisionOf(t.status, t.statusText) ? <span className="decision-chip">ждёт решения</span> : null}
         </button>
       ) : null}
-      <button className={`btn ghost rv-btn ${reviewClass(rv)}${reviewOpen ? ' on' : ''}`}
-        title={rv?.verdict ? `Автопроверка: ${VERDICT[rv.verdict].text.toLowerCase()}` : 'Автопроверка изменений агента'}
-        onClick={() => set({ reviewOpen: !reviewOpen, changesOpen: false, teamOpen: false })}>
-        <VerdictIcon r={rv} /> Проверка{rv && rv.status !== 'running' && rv.findings.length ? <span className="badge">{rv.findings.length}</span> : null}
+      <button className={`btn ghost${previewOpen ? ' on' : ''}`} title="Живое превью проекта: смотри сайт и показывай агенту, что поменять"
+        onClick={() => set({ previewOpen: !previewOpen, changesOpen: false, teamOpen: false, reviewOpen: false })}>
+        <AppWindow size={14} /> Превью
       </button>
-      <button className={`btn ghost${changesOpen ? ' on' : ''}`} title="Изменения в папке агента (⌘⇧D)" onClick={() => set({ changesOpen: !changesOpen, teamOpen: false, reviewOpen: false })}>
+      <button className={`btn ghost rv-btn ${reviewClass(rv)}${reviewOpen ? ' on' : ''}`}
+        aria-label="Автопроверка" title={rv?.verdict ? `Автопроверка: ${VERDICT[rv.verdict].text.toLowerCase()}` : 'Автопроверка изменений агента'}
+        onClick={() => set({ reviewOpen: !reviewOpen, changesOpen: false, teamOpen: false, previewOpen: false })}>
+        <VerdictIcon r={rv} />{rv && rv.status !== 'running' && rv.findings.length ? <span className="badge">{rv.findings.length}</span> : null}
+      </button>
+      <button className={`btn ghost${changesOpen ? ' on' : ''}`} title="Изменения в папке агента (⌘⇧D)" onClick={() => set({ changesOpen: !changesOpen, teamOpen: false, reviewOpen: false, previewOpen: false })}>
         <FileDiff size={14} /> Изменения{count ? <span className="badge">{count}</span> : null}
       </button>
       <button className="btn ghost" title="Шаблоны промптов (⌘K)" aria-label="Шаблоны промптов" onClick={() => set({ paletteOpen: true })}><MessageSquareText size={14} /></button>
@@ -203,10 +209,11 @@ export function AgentsView() {
   const changesOpen = useUi((s) => s.changesOpen);
   const teamOpen = useUi((s) => s.teamOpen);
   const reviewOpen = useUi((s) => s.reviewOpen);
+  const previewOpen = useUi((s) => s.previewOpen);
   const grid = useUi((s) => s.agentsGrid);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'd') { e.preventDefault(); e.stopPropagation(); set((s) => ({ changesOpen: !s.changesOpen, teamOpen: false, reviewOpen: false })); }
+      if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'd') { e.preventDefault(); e.stopPropagation(); set((s) => ({ changesOpen: !s.changesOpen, teamOpen: false, reviewOpen: false, previewOpen: false })); }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
@@ -235,6 +242,7 @@ export function AgentsView() {
           </div>
           {changesOpen && t ? <ChangesPanel key={t.id} tab={t} /> : null}
           {reviewOpen && !changesOpen && t ? <ReviewPanel key={t.id} tab={t} /> : null}
+          {previewOpen && !changesOpen && !reviewOpen && t ? <PreviewPanel key={t.id} tab={t} /> : null}
         </div>
       ) : <Empty />}
     </>

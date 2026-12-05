@@ -1,4 +1,5 @@
-import { app, BrowserWindow, ipcMain, dialog, Notification, shell, nativeTheme, Menu, powerSaveBlocker, globalShortcut } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, Notification, shell, nativeTheme, Menu, powerSaveBlocker, globalShortcut, session, webContents } from 'electron';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,11 +12,13 @@ import { computeStats } from './services/stats';
 import * as git from './services/git';
 import * as queue from './services/queue';
 import * as review from './services/review';
+import * as runner from './services/runner';
+import { CCS_DIR } from '../../src/paths.js';
 import { findClaude } from './services/env';
 import { createTray, refreshTray } from './services/tray';
 import { leadAgentStatus } from './services/claudeArgs';
 import { shellEnv } from './services/env';
-import type { Review } from './shared';
+import type { PreviewElement, Review } from './shared';
 import type { AppNavigate, TabInfo } from './shared';
 
 declare const __CCS_ROOT__: string;
@@ -30,6 +33,88 @@ let win: BrowserWindow | null = null;
 function send(channel: string, ...args: unknown[]) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, ...args);
 }
+
+// ---------------------------------------------------------------- live preview
+
+const PREVIEW_PARTITION = 'persist:ccs-preview';
+const SHOTS_DIR = path.join(CCS_DIR, 'shots');
+
+/** The only <webview> allowed: our preview, on a local URL, with our preload and no Node. */
+function guardPreviews(w: BrowserWindow) {
+  w.webContents.on('will-attach-webview', (e, prefs, params) => {
+    if (!runner.isPreviewUrl(params.src) || params.partition !== PREVIEW_PARTITION) { e.preventDefault(); return; }
+    delete (prefs as any).preloadURL;
+    prefs.preload = path.join(here, '../preload/preview.mjs');
+    prefs.nodeIntegration = false;
+    prefs.nodeIntegrationInSubFrames = false;
+    prefs.contextIsolation = true;
+    prefs.sandbox = false; // ESM preload; the page itself still has no Node
+    prefs.webSecurity = true;
+  });
+  w.webContents.on('did-attach-webview', (_e, guest) => {
+    const outside = (url: string) => { if (/^https?:/i.test(url)) void shell.openExternal(url); };
+    guest.on('will-navigate', (e, url) => { if (!runner.isPreviewUrl(url)) { e.preventDefault(); outside(url); } });
+    guest.on('will-redirect', (e, url) => { if (!runner.isPreviewUrl(url)) { e.preventDefault(); outside(url); } });
+    guest.setWindowOpenHandler(({ url }) => { outside(url); return { action: 'deny' }; });
+  });
+}
+
+/** Failed requests of preview pages go to the renderer, keyed by the page's webContents id. */
+function watchPreviewNetwork() {
+  const ses = session.fromPartition(PREVIEW_PARTITION);
+  const skip = (t: string) => t === 'webSocket' || t === 'ping' || t === 'cspReport';
+  ses.webRequest.onCompleted({ urls: ['*://*/*'] }, (d) => {
+    if (d.statusCode >= 400 && !skip(d.resourceType) && d.webContentsId != null) {
+      send('preview:net', d.webContentsId, `${d.method} ${d.url.replace(/^https?:\/\//, '')} → ${d.statusCode}`);
+    }
+  });
+  ses.webRequest.onErrorOccurred({ urls: ['*://*/*'] }, (d) => {
+    if (skip(d.resourceType) || /ERR_ABORTED|ERR_BLOCKED_BY_CLIENT|ERR_CACHE_MISS/.test(d.error) || d.webContentsId == null) return;
+    send('preview:net', d.webContentsId, `${d.method} ${d.url.replace(/^https?:\/\//, '')} → ${d.error}`);
+  });
+}
+
+/** Save a screenshot of a preview page (or a part of it) and return the file path. */
+async function capturePreview(wcId: number, rect: PreviewElement['rect'] | null, tag: string): Promise<string> {
+  const wc = webContents.fromId(wcId);
+  if (!wc || wc.isDestroyed() || wc.session !== session.fromPartition(PREVIEW_PARTITION)) throw new Error('превью не найдено');
+  let area: Electron.Rectangle | undefined;
+  if (rect) {
+    const pad = 12;
+    const x = Math.max(0, Math.floor(rect.x - pad)); const y = Math.max(0, Math.floor(rect.y - pad));
+    area = { x, y, width: Math.max(1, Math.ceil(rect.width + pad * 2)), height: Math.max(1, Math.ceil(rect.height + pad * 2)) };
+  }
+  const img = await wc.capturePage(area);
+  fs.mkdirSync(SHOTS_DIR, { recursive: true });
+  const file = path.join(SHOTS_DIR, `${new Date().toISOString().replace(/[:.]/g, '-')}-${tag}.png`);
+  fs.writeFileSync(file, img.toPNG());
+  return file;
+}
+
+function cleanShots() {
+  try {
+    const old = Date.now() - 7 * 86400_000;
+    for (const f of fs.readdirSync(SHOTS_DIR)) {
+      const p = path.join(SHOTS_DIR, f);
+      if (fs.statSync(p).mtimeMs < old) fs.rmSync(p, { force: true });
+    }
+  } catch { /* no shots yet */ }
+}
+
+async function projectOf(cwd: string) {
+  const root = (await review.repoRoot(cwd)) ?? cwd;
+  return runner.state(root);
+}
+
+async function learnRecipe(root: string) {
+  const res = await claudeRun(root, runner.learnArgs(store.getState().settings.reviewModel));
+  const recipe = runner.parseLearned(res.stdout);
+  return runner.setRecipe(root, recipe, false);
+}
+
+// Created on first use: finding claude reads the login shell's PATH.
+let headless: review.Runner | null = null;
+const claudeRun: review.Runner = (cwd, args) => (headless ??= review.claudeRunner(findClaude(), shellEnv))(cwd, args);
 
 function updateBadge(list: TabInfo[]) {
   const n = list.filter((t) => t.status === 'waiting' || t.status === 'error').length + listPermissions().filter((p) => !list.some((t) => t.id === p.tabId)).length;
@@ -94,8 +179,10 @@ function createWindow() {
       sandbox: false,
       contextIsolation: true,
       nodeIntegration: false,
+      webviewTag: true, // live preview of the project's local site
     },
   });
+  guardPreviews(win);
   win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
   if (process.env.ELECTRON_RENDERER_URL) win.loadURL(process.env.ELECTRON_RENDERER_URL);
   else win.loadFile(path.join(here, '../renderer/index.html'));
@@ -139,6 +226,16 @@ function registerIpc() {
   h('review:run', async (tabId) => { const r = await review.review(tabId, 'manual'); return typeof r === 'string' ? r : null; });
   h('review:fix', (id) => review.sendToAgent(id));
   h('review:dismiss', (id) => review.dismiss(id));
+  // live preview
+  h('runner:project', (cwd) => projectOf(cwd));
+  h('runner:learn', (root) => learnRecipe(root));
+  h('runner:setRecipe', (root, recipe, approved) => runner.setRecipe(root, recipe, !!approved));
+  h('runner:forget', (root) => runner.forgetRecipe(root));
+  h('runner:start', (root) => runner.start(root));
+  h('runner:stop', (root) => runner.stop(root));
+  h('runner:logs', (root, name) => runner.logs(root, name));
+  h('preview:capture', (wcId, rect, tag) => capturePreview(wcId, rect ?? null, String(tag || 'page').replace(/\W/g, '')));
+  h('preview:ask', (tabId, text) => runner.askAgent(tabId, String(text), tabs.getTab(tabId), tabs.submitPrompt));
   ipcMain.on('pty:write', (_e, id, data) => tabs.write(id, data));
   ipcMain.on('pty:resize', (_e, id, cols, rows) => tabs.resize(id, cols, rows));
   // accounts
@@ -233,7 +330,7 @@ app.whenReady().then(() => {
   review.startReviews({
     settings: () => store.getState().settings,
     tab: (id) => tabs.getTab(id),
-    run: review.claudeRunner(findClaude(), shellEnv),
+    run: claudeRun,
     paste: (id, text) => tabs.submitPrompt(id, text),
     finished: (r: Review) => {
       if (!r.verdict || r.verdict === 'ok' || !store.getState().settings.notifications) return;
@@ -248,9 +345,15 @@ app.whenReady().then(() => {
   review.onReviews((list) => send('review:update', list));
   tabs.onTabEvent((event, tab) => {
     if (event === 'UserPromptSubmit') void review.onPrompt(tab);
-    else if (event === 'Stop') review.onStop(tab);
-    else if (event === 'Closed') review.forgetTab(tab.id);
+    else if (event === 'Stop') {
+      review.onStop(tab);
+      runner.flushAsk(tab.id, tabs.submitPrompt); // a preview ask that waited for the agent
+      send('preview:agentDone', tab.id);
+    } else if (event === 'Closed') { review.forgetTab(tab.id); runner.dropAsks(tab.id); }
   });
+  runner.initRunner({ env: shellEnv, onChange: (root, st) => send('runner:update', root, st) });
+  watchPreviewNetwork();
+  cleanShots();
   queue.onQueue((list) => { send('queue:update', list); updateKeepAwake(); refreshTray(); });
   queue.startQueue({ createTab: tabs.createTab, listTabs: tabs.listTabs });
   tabs.startLimitWatch();
@@ -270,4 +373,7 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => { /* stay in the menu bar; tabs keep running */ });
 app.on('will-quit', () => globalShortcut.unregisterAll());
-app.on('before-quit', () => { tabs.shutdown(); accounts.stopPolling(); });
+app.on('before-quit', () => { tabs.shutdown(); accounts.stopPolling(); runner.stopAll(); });
+// Dev servers run in their own process groups: stop them however the app ends.
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.on(sig, () => { runner.stopAll(); app.quit(); });
+process.on('exit', () => runner.stopAll());
